@@ -1,0 +1,125 @@
+package store
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrNotFound is returned when a record does not exist.
+var ErrNotFound = errors.New("record not found")
+
+// Store defines the persistence contract shared across SQL and NoSQL backends.
+type Store interface {
+	Migrate(ctx context.Context) error
+	Close() error
+	DriverInfo() string
+
+	SaveMessage(ctx context.Context, msg *Message) error
+	GetMessage(ctx context.Context, tenantID, id string) (*Message, error)
+	GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*Message, error)
+	GetMessageByProviderID(ctx context.Context, providerMsgID string) (*Message, error)
+	ListMessages(ctx context.Context, f Filter) ([]*Message, error)
+
+	SaveTemplate(ctx context.Context, tpl *Template) error
+	GetTemplate(ctx context.Context, tenantID, code string) (*Template, error)
+	ListTemplates(ctx context.Context, tenantID string) ([]*Template, error)
+
+	SaveOptOut(ctx context.Context, rec *OptOutRecord) error
+	GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*OptOutRecord, error)
+	ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*OptOutRecord, error)
+
+	SaveWebhookEvent(ctx context.Context, ev *WebhookEvent) error
+
+	AppendAudit(ctx context.Context, entry *AuditEntry) error
+	ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error)
+	LastAudit(ctx context.Context, tenantID string) (*AuditEntry, error)
+}
+
+// SplitStore isolates immutable audit logs into a dedicated secondary database
+// while storing operational notification records in Primary.
+type SplitStore struct {
+	Primary Store
+	Audit   Store
+}
+
+func (s *SplitStore) Migrate(ctx context.Context) error {
+	if err := s.Primary.Migrate(ctx); err != nil {
+		return err
+	}
+	if s.Audit != nil && s.Audit != s.Primary {
+		return s.Audit.Migrate(ctx)
+	}
+	return nil
+}
+
+func (s *SplitStore) Close() error {
+	err := s.Primary.Close()
+	if s.Audit != nil && s.Audit != s.Primary {
+		if e2 := s.Audit.Close(); e2 != nil && err == nil {
+			err = e2
+		}
+	}
+	return err
+}
+
+func (s *SplitStore) DriverInfo() string {
+	if s.Audit == nil || s.Audit == s.Primary {
+		return s.Primary.DriverInfo()
+	}
+	return "split(" + s.Primary.DriverInfo() + "+audit:" + s.Audit.DriverInfo() + ")"
+}
+
+func (s *SplitStore) SaveMessage(ctx context.Context, m *Message) error {
+	return s.Primary.SaveMessage(ctx, m)
+}
+func (s *SplitStore) GetMessage(ctx context.Context, tenantID, id string) (*Message, error) {
+	return s.Primary.GetMessage(ctx, tenantID, id)
+}
+func (s *SplitStore) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*Message, error) {
+	return s.Primary.GetMessageByIdempotencyKey(ctx, tenantID, key)
+}
+func (s *SplitStore) GetMessageByProviderID(ctx context.Context, providerMsgID string) (*Message, error) {
+	return s.Primary.GetMessageByProviderID(ctx, providerMsgID)
+}
+func (s *SplitStore) ListMessages(ctx context.Context, f Filter) ([]*Message, error) {
+	return s.Primary.ListMessages(ctx, f)
+}
+func (s *SplitStore) SaveTemplate(ctx context.Context, t *Template) error {
+	return s.Primary.SaveTemplate(ctx, t)
+}
+func (s *SplitStore) GetTemplate(ctx context.Context, tenantID, code string) (*Template, error) {
+	return s.Primary.GetTemplate(ctx, tenantID, code)
+}
+func (s *SplitStore) ListTemplates(ctx context.Context, tenantID string) ([]*Template, error) {
+	return s.Primary.ListTemplates(ctx, tenantID)
+}
+func (s *SplitStore) SaveOptOut(ctx context.Context, r *OptOutRecord) error {
+	return s.Primary.SaveOptOut(ctx, r)
+}
+func (s *SplitStore) GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*OptOutRecord, error) {
+	return s.Primary.GetActiveOptOut(ctx, tenantID, recipient, channel)
+}
+func (s *SplitStore) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*OptOutRecord, error) {
+	return s.Primary.ListOptOuts(ctx, tenantID, recipient)
+}
+func (s *SplitStore) SaveWebhookEvent(ctx context.Context, ev *WebhookEvent) error {
+	return s.Primary.SaveWebhookEvent(ctx, ev)
+}
+func (s *SplitStore) AppendAudit(ctx context.Context, entry *AuditEntry) error {
+	if s.Audit != nil {
+		return s.Audit.AppendAudit(ctx, entry)
+	}
+	return s.Primary.AppendAudit(ctx, entry)
+}
+func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
+	if s.Audit != nil {
+		return s.Audit.ListAudit(ctx, f)
+	}
+	return s.Primary.ListAudit(ctx, f)
+}
+func (s *SplitStore) LastAudit(ctx context.Context, tenantID string) (*AuditEntry, error) {
+	if s.Audit != nil {
+		return s.Audit.LastAudit(ctx, tenantID)
+	}
+	return s.Primary.LastAudit(ctx, tenantID)
+}

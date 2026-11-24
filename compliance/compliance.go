@@ -1,0 +1,176 @@
+// Package compliance enforces Kenya Data Protection Act 2019 §37 opt-out rules,
+// Communications Authority (CA) promotional quiet hours (21:00–07:00 EAT),
+// Swahili/English STOP keyword detection, and per-recipient hourly rate limits.
+package compliance
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/kenya-notify/kenya-notify/audit"
+	"github.com/kenya-notify/kenya-notify/store"
+)
+
+var (
+	ErrRecipientOptedOut = errors.New("recipient opted out under Kenya DPA §37")
+	ErrQuietHoursBlocked = errors.New("promotional marketing message blocked during Kenya CA quiet hours (21:00-07:00 EAT)")
+	ErrRateLimitExceeded = errors.New("recipient hourly notification rate limit exceeded")
+)
+
+// EastAfricaTime returns the fixed EAT (UTC+3) location.
+var EastAfricaTime = time.FixedZone("EAT", 3*3600)
+
+// Guard evaluates Kenya DPA/CA messaging compliance rules.
+type Guard struct {
+	store            store.Store
+	audit            *audit.Logger
+	rateLimitPerHour int
+}
+
+// NewGuard creates a compliance guard backed by st and aud.
+func NewGuard(st store.Store, aud *audit.Logger, rateLimitPerHour int) *Guard {
+	return &Guard{store: st, audit: aud, rateLimitPerHour: rateLimitPerHour}
+}
+
+// IsStopKeyword returns true if incoming SMS/WhatsApp reply text is an English or Swahili opt-out command.
+func IsStopKeyword(text string) (bool, string) {
+	first := strings.ToUpper(strings.TrimSpace(text))
+	if fields := strings.Fields(first); len(fields) > 0 {
+		first = fields[0]
+	}
+	switch first {
+	case "STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "TOKA", "SIMAMA", "ACHA", "JIONDOE":
+		return true, first
+	default:
+		return false, ""
+	}
+}
+
+// IsQuietHoursEAT reports whether t falls within Kenya CA promotional quiet hours (21:00–07:00 EAT).
+func IsQuietHoursEAT(t time.Time) bool {
+	eat := t.In(EastAfricaTime)
+	h := eat.Hour()
+	return h >= 21 || h < 7
+}
+
+// NextPermissibleWindowEAT returns the next 07:00 EAT timestamp if t is inside quiet hours, or t itself.
+func NextPermissibleWindowEAT(t time.Time) time.Time {
+	eat := t.In(EastAfricaTime)
+	if !IsQuietHoursEAT(eat) {
+		return t
+	}
+	year, month, day := eat.Date()
+	if eat.Hour() >= 21 {
+		nextDay := eat.Add(24 * time.Hour)
+		year, month, day = nextDay.Date()
+	}
+	return time.Date(year, month, day, 7, 0, 0, 0, EastAfricaTime)
+}
+
+// RecordOptOut stores an active DPA §37 opt-out record.
+func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, keyword, reason string) (*store.OptOutRecord, error) {
+	if tenantID == "" || strings.TrimSpace(recipient) == "" {
+		return nil, fmt.Errorf("tenant_id and recipient are required")
+	}
+	if channel == "" {
+		channel = "all"
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	rec := &store.OptOutRecord{
+		ID:        "opt_" + hex.EncodeToString(b),
+		TenantID:  tenantID,
+		Recipient: strings.TrimSpace(recipient),
+		Channel:   strings.ToLower(channel),
+		Keyword:   keyword,
+		Reason:    reason,
+		Active:    true,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := g.store.SaveOptOut(ctx, rec); err != nil {
+		return nil, err
+	}
+	if g.audit != nil {
+		_, _ = g.audit.Record(ctx, audit.Event{
+			TenantID: tenantID, ActorID: "recipient", Action: "optout.recorded",
+			ResourceType: "optout", ResourceID: rec.ID,
+			Details: map[string]any{"channel": rec.Channel, "keyword": keyword},
+		})
+	}
+	return rec, nil
+}
+
+// RemoveOptOut revokes active opt-out records matching recipient & channel.
+func (g *Guard) RemoveOptOut(ctx context.Context, tenantID, recipient, channel string) error {
+	list, err := g.store.ListOptOuts(ctx, tenantID, recipient)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, r := range list {
+		if r.Active && (channel == "" || channel == "all" || r.Channel == channel || r.Channel == "all") {
+			r.Active = false
+			r.RevokedAt = &now
+			if err := g.store.SaveOptOut(ctx, r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// IsOptedOut checks whether recipient has opted out for channel or all.
+func (g *Guard) IsOptedOut(ctx context.Context, tenantID, recipient, channel string) (bool, *store.OptOutRecord, error) {
+	rec, err := g.store.GetActiveOptOut(ctx, tenantID, recipient, channel)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil, nil
+		}
+		return false, nil, err
+	}
+	return true, rec, nil
+}
+
+// CheckSend validates DPA §37 opt-out, CA promotional quiet hours, and rate limits.
+// Returns (deferUntil, nil) when a marketing message falls in quiet hours and deferQuiet is true.
+func (g *Guard) CheckSend(ctx context.Context, tenantID, recipient string, ch store.Channel, cat store.Category, now time.Time, deferQuiet bool) (*time.Time, error) {
+	if cat == "" {
+		cat = store.CategoryTransactional
+	}
+	// Emergency and critical transactional alerts bypass promotional opt-outs unless globally blocked on channel "all".
+	opted, rec, err := g.IsOptedOut(ctx, tenantID, recipient, string(ch))
+	if err != nil {
+		return nil, err
+	}
+	if opted {
+		if cat == store.CategoryMarketing || cat == store.CategoryService {
+			return nil, fmt.Errorf("%w (id=%s channel=%s)", ErrRecipientOptedOut, rec.ID, rec.Channel)
+		}
+		if cat == store.CategoryTransactional && rec.Channel == "all" {
+			// Emergency alerts still transmit; regular transactional notices respect global "all" channel stop.
+			return nil, fmt.Errorf("%w (global all-channel block id=%s)", ErrRecipientOptedOut, rec.ID)
+		}
+	}
+
+	if cat == store.CategoryMarketing && IsQuietHoursEAT(now) {
+		if !deferQuiet {
+			return nil, ErrQuietHoursBlocked
+		}
+		next := NextPermissibleWindowEAT(now).UTC()
+		return &next, nil
+	}
+
+	if g.rateLimitPerHour > 0 && cat != store.CategoryEmergency {
+		since := now.Add(-1 * time.Hour)
+		recent, err := g.store.ListMessages(ctx, store.Filter{TenantID: tenantID, Recipient: recipient, Since: &since})
+		if err == nil && len(recent) >= g.rateLimitPerHour {
+			return nil, fmt.Errorf("%w (%d/%d in past hour)", ErrRateLimitExceeded, len(recent), g.rateLimitPerHour)
+		}
+	}
+	return nil, nil
+}

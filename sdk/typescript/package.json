@@ -1,0 +1,7 @@
+{
+  "name": "@kenya-notify/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TypeScript SDK client for Kenya Notify (SMS, WhatsApp, Email, Push, DPA §37 & CA compliance)",
+  "main": "index.ts"
+}

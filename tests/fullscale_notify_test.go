@@ -81,14 +81,14 @@ func TestFullScaleMultiDatabaseKenyaNotify(t *testing.T) {
 				TenantID: tenant, Recipient: fmt.Sprintf("0712%06d", i),
 				Channel: store.ChannelWhatsApp, FallbackChannels: []store.Channel{store.ChannelSMS},
 				Locale: loc, TemplateCode: "appointment_reminder",
-				Vars: map[string]any{"patient_name": "Jane", "caregiver_name": "Grace", "visit_time": "15:00"},
+				Vars:           map[string]any{"patient_name": "Jane", "caregiver_name": "Grace", "visit_time": "15:00"},
 				IdempotencyKey: fmt.Sprintf("idk-wa-%d", i),
 			}
 		case i < 40:
 			req = engine.SendRequest{
 				TenantID: tenant, Recipient: fmt.Sprintf("0733%06d", i),
 				Channel: store.ChannelSMS, Locale: loc, TemplateCode: "otp_verify",
-				Vars: map[string]any{"code": fmt.Sprintf("%06d", 100000+i)},
+				Vars:           map[string]any{"code": fmt.Sprintf("%06d", 100000+i)},
 				IdempotencyKey: fmt.Sprintf("idk-sms-%d", i),
 			}
 		case i < 50:

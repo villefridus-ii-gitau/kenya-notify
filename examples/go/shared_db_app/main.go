@@ -4,12 +4,12 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
-	"path/filepath"
 	"os"
+	"path/filepath"
 
 	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
-	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers"
 	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
+	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers"
 )
 
 func main() {

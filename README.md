@@ -12,6 +12,33 @@ A modular, database-agnostic **Kenya Multi-Channel Notification Engine (SMS, Wha
 - **Immutable SHA-256 Audit Chain & Kenya PII Redactor** ([`audit/`](audit/audit.go), [`redaction/`](redaction/redaction.go)).
 - **Predefined Routes, Smart 404 Suggestions, Embedded Studio UI (`/ui/`), CLI, Go/Python/TS SDKs**.
 
+## Use it as a package (import and go)
+
+```go
+import kenyanotify "github.com/kenya-notify/kenya-notify"
+
+// Pure helpers — no setup required.
+p, _ := kenyanotify.Normalize("0712345678") // +254712345678, safaricom
+segments, encoding, cost := kenyanotify.SMSSegments("Habari")
+
+// One-line send with an isolated in-memory client + sandbox providers.
+msg, err := kenyanotify.Send(ctx, "0712345678", "Hello")
+
+// Or build a configured client for an application.
+c, _ := kenyanotify.New(
+    kenyanotify.WithSQL("sqlite", "./notify.db"),
+    kenyanotify.WithTemplates("my-tenant"),
+    kenyanotify.WithRateLimit(30),
+)
+defer c.Close()
+msg, err = c.Send(ctx, kenyanotify.SendOptions{
+    Tenant: "my-tenant", To: "0712345678", Template: "otp_verify",
+    Vars: map[string]any{"code": "123456"}, IdempotencyKey: "order-9821",
+})
+```
+
+Full guide: [`docs/package.md`](docs/package.md). Run `go run ./examples/go/import_and_use`.
+
 ## Quick Start
 
 ```bash

@@ -1,0 +1,80 @@
+package sdk
+
+// This file mirrors the top-level import-and-use API for callers that already
+// depend on the sdk/go path. Both facades share the same implementation.
+
+import (
+	"context"
+	stdsql "database/sql"
+	"net/http"
+	"time"
+
+	kn "github.com/kenya-notify/kenya-notify"
+	"github.com/kenya-notify/kenya-notify/provider"
+	"github.com/kenya-notify/kenya-notify/store"
+)
+
+type (
+	Phone       = kn.Phone
+	Client      = kn.Client
+	SendOptions = kn.SendOptions
+	Option      = kn.Option
+)
+
+// Normalize parses a Kenyan phone number into E.164/MSISDN/carrier form.
+func Normalize(raw string) (Phone, error) { return kn.Normalize(raw) }
+
+// NormalizeE164 returns the +254... form of a Kenyan number.
+func NormalizeE164(raw string) (string, error) { return kn.NormalizeE164(raw) }
+
+// Mask redacts the middle digits of a Kenyan phone number.
+func Mask(raw string) string { return kn.Mask(raw) }
+
+// Carrier classifies a number by Kenyan mobile network operator.
+func Carrier(raw string) string { return kn.Carrier(raw) }
+
+// Redact masks inline PII in a string.
+func Redact(s string) string { return kn.Redact(s) }
+
+// IsStop checks English/Swahili opt-out keywords.
+func IsStop(text string) (bool, string) { return kn.IsStop(text) }
+
+// InQuietHours reports CA promotional quiet hours (21:00–07:00 EAT).
+func InQuietHours(t time.Time) bool { return kn.InQuietHours(t) }
+
+// NextWindow returns the next permissible 07:00 EAT send window.
+func NextWindow(t time.Time) time.Time { return kn.NextWindow(t) }
+
+// SMSSegments computes GSM-7/UCS-2 segments and estimated KES cost.
+func SMSSegments(text string) (int, string, float64) { return kn.SMSSegments(text) }
+
+// NewClient constructs a configured client; New() uses in-memory sandbox mode.
+func NewClient(opts ...Option) (*Client, error) { return kn.New(opts...) }
+
+// Send sends a plain-text SMS with the process-wide in-memory client.
+func Send(ctx context.Context, to, body string) (*kn.Message, error) { return kn.Send(ctx, to, body) }
+
+// SendMessage sends using full options with the process-wide in-memory client.
+func SendMessage(ctx context.Context, o SendOptions) (*kn.Message, error) {
+	return kn.SendMessage(ctx, o)
+}
+
+// WithSQL, WithSharedDB and other options are re-exported for convenience.
+var (
+	WithSQL            = kn.WithSQL
+	WithSharedDB       = func(db *stdsql.DB) Option { return kn.WithSharedDB(db) }
+	WithStore          = func(st store.Store) Option { return kn.WithStore(st) }
+	WithProvider       = func(p provider.Provider) Option { return kn.WithProvider(p) }
+	WithProviders      = func(ps ...provider.Provider) Option { return kn.WithProviders(ps...) }
+	WithRateLimit      = kn.WithRateLimit
+	WithClock          = kn.WithClock
+	WithTemplates      = kn.WithTemplates
+	WithTablePrefix    = kn.WithTablePrefix
+	WithSchema         = kn.WithSchema
+	WithAuditDB        = kn.WithAuditDB
+	WithWebhookSecrets = kn.WithWebhookSecrets
+	WithMaxBodyBytes   = kn.WithMaxBodyBytes
+)
+
+// Handler returns the HTTP API handler of the process-wide default client.
+func Handler() (http.Handler, error) { return kn.Handler() }

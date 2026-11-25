@@ -3,12 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -68,9 +64,12 @@ func (w *WhatsAppCloud) Send(ctx context.Context, req DispatchRequest) (*Dispatc
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("WhatsApp Cloud HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, safeHTTPError("WhatsApp Cloud", resp.StatusCode, raw)
 	}
 	var out struct {
 		Messages []struct {
@@ -85,24 +84,14 @@ func (w *WhatsAppCloud) Send(ctx context.Context, req DispatchRequest) (*Dispatc
 	return &DispatchResult{Provider: "whatsapp_cloud", ProviderMessageID: msgID, Status: "sent"}, nil
 }
 
-// VerifyWhatsAppSignature checks Meta's X-Hub-Signature-256 header in constant time.
+// VerifyWhatsAppSignature checks Meta's X-Hub-Signature-256 header in constant
+// time. Unlike a permissive implementation, an empty secret is rejected: a
+// misconfigured deployment must not accept unsigned webhooks.
 func VerifyWhatsAppSignature(secret string, body []byte, header string) bool {
-	if secret == "" {
-		return true
-	}
-	hexSig := strings.TrimPrefix(strings.TrimSpace(header), "sha256=")
-	got, err := hex.DecodeString(hexSig)
-	if err != nil {
-		return false
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(body)
-	return hmac.Equal(got, mac.Sum(nil))
+	return VerifySharedSecret(secret, body, header)
 }
 
 // SignWhatsAppPayload computes a Meta X-Hub-Signature-256 header value.
 func SignWhatsAppPayload(secret string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return SignSharedSecret(secret, body)
 }

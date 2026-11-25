@@ -5,14 +5,13 @@ package templates
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"text/template"
 	"time"
 	"unicode/utf8"
 
+	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/store"
 )
 
@@ -35,9 +34,7 @@ func (r *Registry) Upsert(ctx context.Context, tpl *store.Template) (*store.Temp
 		return nil, fmt.Errorf("at least one locale body (e.g. 'en' or 'sw') is required")
 	}
 	if tpl.ID == "" {
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		tpl.ID = "tpl_" + hex.EncodeToString(b)
+		tpl.ID = id.New("tpl")
 	}
 	if tpl.Category == "" {
 		tpl.Category = store.CategoryTransactional

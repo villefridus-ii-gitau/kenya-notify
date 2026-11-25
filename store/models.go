@@ -106,14 +106,14 @@ type OptOutRecord struct {
 
 // WebhookEvent persists inbound carrier/provider DLR and reply callbacks.
 type WebhookEvent struct {
-	ID          string         `json:"id"`
-	TenantID    string         `json:"tenant_id"`
-	Provider    string         `json:"provider"`
-	EventType   string         `json:"event_type"`
-	ExternalID  string         `json:"external_id,omitempty"`
-	Recipient   string         `json:"recipient,omitempty"`
-	Payload     map[string]any `json:"payload,omitempty"`
-	ReceivedAt  time.Time      `json:"received_at"`
+	ID         string         `json:"id"`
+	TenantID   string         `json:"tenant_id"`
+	Provider   string         `json:"provider"`
+	EventType  string         `json:"event_type"`
+	ExternalID string         `json:"external_id,omitempty"`
+	Recipient  string         `json:"recipient,omitempty"`
+	Payload    map[string]any `json:"payload,omitempty"`
+	ReceivedAt time.Time      `json:"received_at"`
 }
 
 // AuditEntry is a hash-chained, PII-redacted record in the immutable audit log.

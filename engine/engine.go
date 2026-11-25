@@ -4,8 +4,7 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/kenya-notify/kenya-notify/audit"
 	"github.com/kenya-notify/kenya-notify/compliance"
+	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/phone"
 	"github.com/kenya-notify/kenya-notify/provider"
 	"github.com/kenya-notify/kenya-notify/store"
@@ -21,21 +21,21 @@ import (
 
 // SendRequest specifies a notification to validate, render, and dispatch.
 type SendRequest struct {
-	TenantID           string            `json:"tenant_id"`
-	Recipient          string            `json:"recipient"`
-	Channel            store.Channel     `json:"channel"`
-	FallbackChannels   []store.Channel   `json:"fallback_channels,omitempty"`
-	Category           store.Category    `json:"category,omitempty"`
-	Locale             string            `json:"locale,omitempty"`
-	TemplateCode       string            `json:"template_code,omitempty"`
-	Vars               map[string]any    `json:"vars,omitempty"`
-	Subject            string            `json:"subject,omitempty"`
-	Body               string            `json:"body,omitempty"`
-	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
-	ScheduleAt         *time.Time        `json:"schedule_at,omitempty"`
-	DeferOnQuietHours  bool              `json:"defer_on_quiet_hours,omitempty"`
-	ActorID            string            `json:"actor_id,omitempty"`
-	Metadata           map[string]any    `json:"metadata,omitempty"`
+	TenantID          string          `json:"tenant_id"`
+	Recipient         string          `json:"recipient"`
+	Channel           store.Channel   `json:"channel"`
+	FallbackChannels  []store.Channel `json:"fallback_channels,omitempty"`
+	Category          store.Category  `json:"category,omitempty"`
+	Locale            string          `json:"locale,omitempty"`
+	TemplateCode      string          `json:"template_code,omitempty"`
+	Vars              map[string]any  `json:"vars,omitempty"`
+	Subject           string          `json:"subject,omitempty"`
+	Body              string          `json:"body,omitempty"`
+	IdempotencyKey    string          `json:"idempotency_key,omitempty"`
+	ScheduleAt        *time.Time      `json:"schedule_at,omitempty"`
+	DeferOnQuietHours bool            `json:"defer_on_quiet_hours,omitempty"`
+	ActorID           string          `json:"actor_id,omitempty"`
+	Metadata          map[string]any  `json:"metadata,omitempty"`
 }
 
 // Engine coordinates providers, templates, compliance rules, and store persistence.
@@ -47,6 +47,44 @@ type Engine struct {
 	audit     *audit.Logger
 	providers map[store.Channel][]provider.Provider
 	clock     func() time.Time
+	idemLocks keyedLocks
+}
+
+// keyedLocks serializes concurrent sends that share an idempotency key while
+// allowing unrelated sends to proceed in parallel.
+type keyedLocks struct {
+	mu sync.Mutex
+	m  map[string]*keyedLockRef
+}
+
+type keyedLockRef struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (k *keyedLocks) lock(key string) func() {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = make(map[string]*keyedLockRef)
+	}
+	ref := k.m[key]
+	if ref == nil {
+		ref = &keyedLockRef{}
+		k.m[key] = ref
+	}
+	ref.refs++
+	k.mu.Unlock()
+
+	ref.mu.Lock()
+	return func() {
+		ref.mu.Unlock()
+		k.mu.Lock()
+		ref.refs--
+		if ref.refs == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
 }
 
 // New constructs a notification delivery Engine.
@@ -85,8 +123,15 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		req.Channel = store.ChannelSMS
 	}
 	if req.IdempotencyKey != "" {
-		if existing, err := e.store.GetMessageByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey); err == nil && existing != nil {
+		unlock := e.idemLocks.lock(req.TenantID + "::" + req.IdempotencyKey)
+		defer unlock()
+		existing, err := e.store.GetMessageByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
+		if err == nil && existing != nil {
 			return existing, nil
+		}
+		// A failed lookup must not silently turn into a duplicate send.
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("idempotency lookup failed: %w", err)
 		}
 	}
 
@@ -325,8 +370,13 @@ func (e *Engine) IngestDeliveryReport(ctx context.Context, tenantID string, rep 
 		return nil, optOut, nil
 	}
 	msg, err := e.store.GetMessageByProviderID(ctx, rep.ProviderMessageID)
-	if err != nil {
+	if err != nil || msg == nil {
 		return nil, optOut, nil
+	}
+	// A provider message ID must never let one tenant mutate another tenant's
+	// message through a webhook.
+	if msg.TenantID != tenantID {
+		return nil, optOut, fmt.Errorf("delivery report rejected: provider message ID belongs to another tenant")
 	}
 	if rep.Status != "" {
 		msg.Status = rep.Status
@@ -357,8 +407,4 @@ func (e *Engine) logAudit(ctx context.Context, tenantID, actor, action, resID, o
 	})
 }
 
-func randID(prefix string) string {
-	b := make([]byte, 10)
-	_, _ = rand.Read(b)
-	return prefix + "_" + hex.EncodeToString(b)
-}
+func randID(prefix string) string { return id.New(prefix) }

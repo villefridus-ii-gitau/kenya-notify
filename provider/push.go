@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -59,9 +57,12 @@ func (p *PushProvider) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("push HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, safeHTTPError("push", resp.StatusCode, raw)
 	}
 	return &DispatchResult{Provider: "fcm_push", ProviderMessageID: "fcm_" + req.MessageID, Status: "sent"}, nil
 }

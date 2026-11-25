@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -24,22 +25,43 @@ import (
 	"github.com/kenya-notify/kenya-notify/verify"
 )
 
+// DefaultMaxBodyBytes bounds request bodies (webhooks, sends, templates).
+const DefaultMaxBodyBytes int64 = 1 << 20 // 1 MiB
+
 // MountOptions configures mounting Kenya Notify onto an existing *http.ServeMux.
 type MountOptions struct {
-	Prefix         string // Optional prefix such as "/api/notify"
-	WhatsAppSecret string // Optional Meta X-Hub-Signature-256 secret
+	Prefix               string // Optional prefix such as "/api/notify"
+	WhatsAppSecret       string // Meta X-Hub-Signature-256 secret (enforced when set)
+	WhatsAppVerifyToken  string // Meta hub.verify_token for the GET challenge
+	AfricasTalkingSecret string // HMAC secret for Africa's Talking webhooks
+	GenericSecret        string // HMAC secret for generic JSON webhooks
+	MaxBodyBytes         int64  // Request body limit (default 1 MiB)
 }
 
 // Server exposes Kenya Notify REST endpoints & Studio UI.
 type Server struct {
-	Hub            *notify.NotifyHub
-	WhatsAppSecret string
-	mux            *http.ServeMux
+	Hub                  *notify.NotifyHub
+	WhatsAppSecret       string
+	WhatsAppVerifyToken  string
+	AfricasTalkingSecret string
+	GenericSecret        string
+	maxBodyBytes         int64
+	mux                  *http.ServeMux
 }
 
-// NewServer constructs an HTTP Server bound to hub.
+// NewServer constructs an HTTP Server bound to hub. Webhook secrets are
+// inherited from hub.WebhookSecrets unless overridden in MountOptions.
 func NewServer(hub *notify.NotifyHub) *Server {
-	s := &Server{Hub: hub, mux: http.NewServeMux()}
+	s := &Server{Hub: hub, maxBodyBytes: DefaultMaxBodyBytes, mux: http.NewServeMux()}
+	if hub != nil {
+		s.WhatsAppSecret = hub.WebhookSecrets.WhatsAppAppSecret
+		s.WhatsAppVerifyToken = hub.WebhookSecrets.WhatsAppVerifyToken
+		s.AfricasTalkingSecret = hub.WebhookSecrets.AfricasTalkingSecret
+		s.GenericSecret = hub.WebhookSecrets.GenericSecret
+		if hub.WebhookMaxBodyBytes > 0 {
+			s.maxBodyBytes = hub.WebhookMaxBodyBytes
+		}
+	}
 	s.registerRoutes()
 	return s
 }
@@ -50,7 +72,21 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 		return nil, fmt.Errorf("mux and hub are required")
 	}
 	srv := NewServer(hub)
-	srv.WhatsAppSecret = opts.WhatsAppSecret
+	if opts.WhatsAppSecret != "" {
+		srv.WhatsAppSecret = opts.WhatsAppSecret
+	}
+	if opts.WhatsAppVerifyToken != "" {
+		srv.WhatsAppVerifyToken = opts.WhatsAppVerifyToken
+	}
+	if opts.AfricasTalkingSecret != "" {
+		srv.AfricasTalkingSecret = opts.AfricasTalkingSecret
+	}
+	if opts.GenericSecret != "" {
+		srv.GenericSecret = opts.GenericSecret
+	}
+	if opts.MaxBodyBytes > 0 {
+		srv.maxBodyBytes = opts.MaxBodyBytes
+	}
 	prefix := routes.NormalizePrefix(opts.Prefix)
 	if prefix == "" {
 		mux.Handle("/", srv)
@@ -61,7 +97,68 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	h := http.Handler(s.mux)
+	h = s.securityHeaders(h)
+	h = s.limitBody(h)
+	h = recoverPanics(h)
+	h.ServeHTTP(w, r)
+}
+
+// limitBody caps request bodies so an unauthenticated caller cannot exhaust
+// memory with an oversized payload.
+func (s *Server) limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && s.maxBodyBytes > 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// recoverPanics converts a handler panic into a generic 500 response without
+// leaking stack traces or PII to the caller.
+func recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("kenya-notify: recovered panic handling %s %s: %v", r.Method, r.URL.Path, rec)
+				writeError(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// readBody reads a (size-limited) request body and maps oversized bodies to 413.
+func (s *Server) readBody(r *http.Request) ([]byte, int, error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, http.StatusRequestEntityTooLarge, err
+		}
+		return nil, http.StatusBadRequest, err
+	}
+	return raw, 0, nil
+}
+
+// verifyWebhook checks the optional HMAC-SHA256 shared secret on raw body bytes.
+func verifyWebhook(secret string, r *http.Request, raw []byte) bool {
+	if secret == "" {
+		return true // validation is opt-in per webhook; configure for public endpoints
+	}
+	return provider.VerifySharedSecret(secret, raw, r.Header.Get("X-Kenya-Notify-Signature"))
 }
 
 func (s *Server) registerRoutes() {
@@ -320,7 +417,15 @@ func (s *Server) handleAfricasTalkingWebhook(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
-	raw, _ := io.ReadAll(r.Body)
+	raw, status, err := s.readBody(r)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	if !verifyWebhook(s.AfricasTalkingSecret, r, raw) {
+		writeError(w, http.StatusUnauthorized, "invalid Africa's Talking webhook signature")
+		return
+	}
 	form, _ := url.ParseQuery(string(raw))
 	rep := provider.ParseAfricasTalkingWebhook(form)
 	tenantID := r.URL.Query().Get("tenant_id")
@@ -334,10 +439,22 @@ func (s *Server) handleAfricasTalkingWebhook(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		if s.WhatsAppVerifyToken != "" && r.URL.Query().Get("hub.verify_token") != s.WhatsAppVerifyToken {
+			writeError(w, http.StatusForbidden, "invalid WhatsApp verification token")
+			return
+		}
 		_, _ = w.Write([]byte(r.URL.Query().Get("hub.challenge")))
 		return
 	}
-	raw, _ := io.ReadAll(r.Body)
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")
+		return
+	}
+	raw, status, err := s.readBody(r)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
 	if !provider.VerifyWhatsAppSignature(s.WhatsAppSecret, raw, r.Header.Get("X-Hub-Signature-256")) {
 		writeError(w, http.StatusUnauthorized, "invalid WhatsApp X-Hub-Signature-256")
 		return
@@ -379,7 +496,16 @@ func (s *Server) handleGenericWebhook(w http.ResponseWriter, r *http.Request) {
 		InboundText       string `json:"inbound_text"`
 		FailureReason     string `json:"failure_reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	raw, status, readErr := s.readBody(r)
+	if readErr != nil {
+		writeError(w, status, readErr.Error())
+		return
+	}
+	if !verifyWebhook(s.GenericSecret, r, raw) {
+		writeError(w, http.StatusUnauthorized, "invalid generic webhook signature")
+		return
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

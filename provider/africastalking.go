@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -71,9 +70,12 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Africa's Talking HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, safeHTTPError("Africa's Talking", resp.StatusCode, raw)
 	}
 
 	var parsed struct {

@@ -10,12 +10,12 @@ import (
 
 // MockProvider is a thread-safe in-memory provider used for testing, local demos, and fallback tests.
 type MockProvider struct {
-	mu           sync.Mutex
-	channel      store.Channel
-	name         string
-	FailNext     int
-	Sent         []DispatchRequest
-	counter      int
+	mu       sync.Mutex
+	channel  store.Channel
+	name     string
+	FailNext int
+	Sent     []DispatchRequest
+	counter  int
 }
 
 // NewMockProvider creates a deterministic sandbox provider for channel ch.

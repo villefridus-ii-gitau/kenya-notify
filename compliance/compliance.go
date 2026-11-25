@@ -5,14 +5,13 @@ package compliance
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/kenya-notify/kenya-notify/audit"
+	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/store"
 )
 
@@ -43,6 +42,8 @@ func IsStopKeyword(text string) (bool, string) {
 	if fields := strings.Fields(first); len(fields) > 0 {
 		first = fields[0]
 	}
+	// Real inbound SMS often arrives as "STOP.", "TOKA!" or "STOP,".
+	first = strings.Trim(first, ".,!?;:()[]\"'")
 	switch first {
 	case "STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "TOKA", "SIMAMA", "ACHA", "JIONDOE":
 		return true, first
@@ -80,10 +81,8 @@ func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, 
 	if channel == "" {
 		channel = "all"
 	}
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
 	rec := &store.OptOutRecord{
-		ID:        "opt_" + hex.EncodeToString(b),
+		ID:        id.New("opt"),
 		TenantID:  tenantID,
 		Recipient: strings.TrimSpace(recipient),
 		Channel:   strings.ToLower(channel),
@@ -168,7 +167,12 @@ func (g *Guard) CheckSend(ctx context.Context, tenantID, recipient string, ch st
 	if g.rateLimitPerHour > 0 && cat != store.CategoryEmergency {
 		since := now.Add(-1 * time.Hour)
 		recent, err := g.store.ListMessages(ctx, store.Filter{TenantID: tenantID, Recipient: recipient, Since: &since})
-		if err == nil && len(recent) >= g.rateLimitPerHour {
+		// Fail closed: if the store is unavailable we must not silently
+		// bypass the hourly cap.
+		if err != nil {
+			return nil, fmt.Errorf("rate limit check unavailable: %w", err)
+		}
+		if len(recent) >= g.rateLimitPerHour {
 			return nil, fmt.Errorf("%w (%d/%d in past hour)", ErrRateLimitExceeded, len(recent), g.rateLimitPerHour)
 		}
 	}

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -62,9 +60,12 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Safaricom SMS HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, safeHTTPError("Safaricom SMS", resp.StatusCode, raw)
 	}
 	var out map[string]any
 	_ = json.Unmarshal(raw, &out)

@@ -4,7 +4,6 @@ package audit
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/redaction"
 	"github.com/kenya-notify/kenya-notify/store"
 )
@@ -159,8 +159,4 @@ func computeEntryHash(e *store.AuditEntry) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func randID(prefix string) string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return prefix + "_" + hex.EncodeToString(b)
-}
+func randID(prefix string) string { return id.New(prefix) }

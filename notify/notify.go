@@ -15,8 +15,19 @@ import (
 	"github.com/kenya-notify/kenya-notify/store"
 	"github.com/kenya-notify/kenya-notify/store/nosql"
 	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
+	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers" // register pg/mysql/sqlite drivers for import-and-use ergonomics
 	"github.com/kenya-notify/kenya-notify/templates"
 )
+
+// WebhookSecrets configures authentication for inbound provider webhooks.
+// Any non-empty secret is enforced in constant time; an empty secret disables
+// validation for that specific webhook (use only behind a trusted gateway).
+type WebhookSecrets struct {
+	WhatsAppAppSecret    string
+	WhatsAppVerifyToken  string
+	AfricasTalkingSecret string
+	GenericSecret        string
+}
 
 // Config configures database backends, Kenya compliance limits, templates, and channel providers.
 type Config struct {
@@ -35,6 +46,12 @@ type Config struct {
 	SeedTenantID         string
 	RateLimitPerHour     int
 	Clock                func() time.Time
+
+	// WebhookSecrets authenticates inbound webhooks. Configure these when the
+	// HTTP API is exposed to the internet (see api.MountOptions for overrides).
+	WebhookSecrets WebhookSecrets
+	// WebhookMaxBodyBytes caps inbound webhook bodies (default 1 MiB).
+	WebhookMaxBodyBytes int64
 }
 
 // NotifyHub is the top-level orchestrator for Kenya Notify.
@@ -45,6 +62,9 @@ type NotifyHub struct {
 	Templates *templates.Registry
 	Engine    *engine.Engine
 	Mocks     map[store.Channel]*provider.MockProvider
+
+	WebhookSecrets      WebhookSecrets
+	WebhookMaxBodyBytes int64
 }
 
 // New initializes NotifyHub with shared DB, dedicated DB, SplitStore, or in-memory persistence.
@@ -122,7 +142,10 @@ func New(cfg Config) (*NotifyHub, error) {
 		}
 	}
 
-	return &NotifyHub{Store: st, Audit: aud, Guard: guard, Templates: tpl, Engine: eng, Mocks: mocks}, nil
+	return &NotifyHub{
+		Store: st, Audit: aud, Guard: guard, Templates: tpl, Engine: eng, Mocks: mocks,
+		WebhookSecrets: cfg.WebhookSecrets, WebhookMaxBodyBytes: cfg.WebhookMaxBodyBytes,
+	}, nil
 }
 
 // Close releases managed SQL/NoSQL store connections (shared host *sql.DB is never closed).

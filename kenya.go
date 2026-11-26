@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -184,7 +185,7 @@ type SendOptions struct {
 }
 
 func (o SendOptions) request() engine.SendRequest {
-	tenant := o.Tenant
+	tenant := strings.TrimSpace(o.Tenant)
 	if tenant == "" {
 		tenant = DefaultTenant
 	}
@@ -195,7 +196,7 @@ func (o SendOptions) request() engine.SendRequest {
 	return engine.SendRequest{
 		TenantID: tenant, Recipient: o.To, Channel: ch, FallbackChannels: o.Fallback,
 		Category: o.Category, Locale: o.Locale, TemplateCode: o.Template, Vars: o.Vars,
-		Subject: o.Subject, Body: o.Body, IdempotencyKey: o.IdempotencyKey,
+		Subject: o.Subject, Body: o.Body, IdempotencyKey: strings.TrimSpace(o.IdempotencyKey),
 		ScheduleAt: o.ScheduleAt, DeferOnQuietHours: o.DeferQuiet, Metadata: o.Metadata,
 	}
 }
@@ -296,6 +297,102 @@ type Client struct {
 	hub *notify.NotifyHub
 }
 
+var (
+	validChannels   = []string{string(ChannelSMS), string(ChannelWhatsApp), string(ChannelEmail), string(ChannelPush)}
+	validCategories = []string{string(CategoryTransactional), string(CategoryService), string(CategoryMarketing), string(CategoryEmergency)}
+)
+
+// safeContext substitutes a usable context for nil, so a caller that passes
+// nil never causes a panic deep inside an HTTP transport.
+func safeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (c *Client) check() error {
+	if c == nil || c.hub == nil {
+		return fmt.Errorf("kenyanotify: nil Client (call New(), NewSetup() or Default() first)")
+	}
+	return nil
+}
+
+// validateSendOptions catches the mistakes callers make most often — a typoed
+// channel/category, a phone number on the email channel, an empty recipient —
+// and returns an actionable error before anything is persisted.
+func validateSendOptions(o *SendOptions) error {
+	if o == nil {
+		return fmt.Errorf("kenyanotify: nil SendOptions")
+	}
+	if o.Channel != "" {
+		normalized := Channel(strings.ToLower(strings.TrimSpace(string(o.Channel))))
+		if !oneOfChannel(normalized) {
+			if hint := provider.SuggestNearest(string(normalized), validChannels); hint != "" {
+				return fmt.Errorf("kenyanotify: unknown channel %q; did you mean %q? (valid: %s)",
+					o.Channel, hint, strings.Join(validChannels, ", "))
+			}
+			return fmt.Errorf("kenyanotify: unknown channel %q (valid: %s)", o.Channel, strings.Join(validChannels, ", "))
+		}
+		o.Channel = normalized
+	}
+	if o.Category != "" {
+		cat := Category(strings.ToLower(strings.TrimSpace(string(o.Category))))
+		if !oneOf(string(cat), validCategories) {
+			hint := provider.SuggestNearest(string(cat), validCategories)
+			if hint != "" {
+				return fmt.Errorf("kenyanotify: unknown category %q; did you mean %q?", o.Category, hint)
+			}
+			return fmt.Errorf("kenyanotify: unknown category %q (valid: %s)", o.Category, strings.Join(validCategories, ", "))
+		}
+		o.Category = cat
+	}
+	for _, ch := range o.Fallback {
+		c := Channel(strings.ToLower(strings.TrimSpace(string(ch))))
+		if !oneOfChannel(c) {
+			return fmt.Errorf("kenyanotify: unknown fallback channel %q (valid: %s)", ch, strings.Join(validChannels, ", "))
+		}
+	}
+	ch := o.Channel
+	if ch == "" {
+		ch = ChannelSMS
+	}
+	recipient := strings.TrimSpace(o.To)
+	switch ch {
+	case ChannelSMS, ChannelWhatsApp:
+		if _, _, _, err := phone.Normalize(recipient); err != nil {
+			return fmt.Errorf("kenyanotify: invalid %s recipient %q: %w", ch, Mask(recipient), err)
+		}
+	case ChannelEmail:
+		if !strings.Contains(recipient, "@") {
+			return fmt.Errorf("kenyanotify: invalid email recipient %q (expected name@example.co.ke)", recipient)
+		}
+	case ChannelPush:
+		if recipient == "" {
+			return fmt.Errorf("kenyanotify: push recipient (device token) is required")
+		}
+	}
+	return nil
+}
+
+func oneOfChannel(ch Channel) bool {
+	for _, v := range validChannels {
+		if string(ch) == v {
+			return true
+		}
+	}
+	return false
+}
+
+func oneOf(v string, allowed []string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
 // New constructs a Client. With no options it uses an isolated in-memory store
 // and sandbox mock providers, making it safe for demos and tests.
 func New(opts ...Option) (*Client, error) {
@@ -315,10 +412,13 @@ func New(opts ...Option) (*Client, error) {
 
 // Send dispatches a notification described by o.
 func (c *Client) Send(ctx context.Context, o SendOptions) (*Message, error) {
-	if c == nil || c.hub == nil {
-		return nil, fmt.Errorf("kenyanotify: nil Client")
+	if err := c.check(); err != nil {
+		return nil, err
 	}
-	return c.hub.Engine.Send(ctx, o.request())
+	if err := validateSendOptions(&o); err != nil {
+		return nil, err
+	}
+	return c.hub.Engine.Send(safeContext(ctx), o.request())
 }
 
 // SendText sends a plain-text message to to using the default tenant and SMS.
@@ -333,51 +433,102 @@ func (c *Client) SendTemplate(ctx context.Context, to, code string, vars map[str
 
 // SendBatch dispatches several notifications, returning messages and counts.
 func (c *Client) SendBatch(ctx context.Context, os []SendOptions) ([]*Message, int, int) {
+	if err := c.check(); err != nil {
+		return nil, 0, len(os)
+	}
 	reqs := make([]engine.SendRequest, 0, len(os))
-	for _, o := range os {
+	var skipped int
+	for i := range os {
+		o := os[i] // do not mutate the caller's slice
+		if err := validateSendOptions(&o); err != nil {
+			skipped++
+			continue
+		}
 		reqs = append(reqs, o.request())
 	}
-	return c.hub.Engine.SendBatch(ctx, reqs)
+	msgs, ok, failed := c.hub.Engine.SendBatch(safeContext(ctx), reqs)
+	return msgs, ok, failed + skipped
 }
 
 // IsOptedOut checks a recipient's DPA §37 opt-out status.
 func (c *Client) IsOptedOut(ctx context.Context, recipient string) (bool, error) {
-	opted, _, err := c.hub.Guard.IsOptedOut(ctx, DefaultTenant, recipient, "all")
+	if err := c.check(); err != nil {
+		return false, err
+	}
+	opted, _, err := c.hub.Guard.IsOptedOut(safeContext(ctx), DefaultTenant, recipient, "all")
 	return opted, err
 }
 
 // RecordOptOut withdraws consent for a recipient (STOP/TOKA equivalent).
 func (c *Client) RecordOptOut(ctx context.Context, recipient, keyword string) (*OptOutRecord, error) {
-	return c.hub.Guard.RecordOptOut(ctx, DefaultTenant, recipient, "all", keyword, "manual opt-out")
+	if err := c.check(); err != nil {
+		return nil, err
+	}
+	return c.hub.Guard.RecordOptOut(safeContext(ctx), DefaultTenant, recipient, "all", keyword, "manual opt-out")
 }
 
 // VerifyAudit verifies the SHA-256 hash chain for tenant (or the default tenant).
 func (c *Client) VerifyAudit(ctx context.Context, tenant string) (*ChainVerification, error) {
+	if err := c.check(); err != nil {
+		return nil, err
+	}
 	if tenant == "" {
 		tenant = DefaultTenant
 	}
-	return c.hub.Audit.VerifyChain(ctx, tenant)
+	return c.hub.Audit.VerifyChain(safeContext(ctx), tenant)
 }
 
 // IngestDeliveryReport applies a provider DLR / inbound reply.
 func (c *Client) IngestDeliveryReport(ctx context.Context, tenant string, rep *DeliveryReport) (*Message, *OptOutRecord, error) {
-	return c.hub.Engine.IngestDeliveryReport(ctx, tenant, rep)
+	if err := c.check(); err != nil {
+		return nil, nil, err
+	}
+	if rep == nil {
+		return nil, nil, fmt.Errorf("kenyanotify: nil DeliveryReport")
+	}
+	if tenant == "" {
+		tenant = DefaultTenant
+	}
+	return c.hub.Engine.IngestDeliveryReport(safeContext(ctx), tenant, rep)
 }
 
 // Handler returns the full HTTP/JSON API as an http.Handler.
-func (c *Client) Handler() http.Handler { return api.NewServer(c.hub) }
+func (c *Client) Handler() http.Handler {
+	if err := c.check(); err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		})
+	}
+	return api.NewServer(c.hub)
+}
 
 // Mount attaches the HTTP API under prefix (e.g. "/api/notify") onto mux.
 func (c *Client) Mount(mux *http.ServeMux, prefix string) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	if mux == nil {
+		return fmt.Errorf("kenyanotify: nil *http.ServeMux")
+	}
 	_, err := api.Mount(mux, c.hub, api.MountOptions{Prefix: prefix})
 	return err
 }
 
 // Hub exposes the full underlying orchestrator for advanced usage.
-func (c *Client) Hub() *notify.NotifyHub { return c.hub }
+func (c *Client) Hub() *notify.NotifyHub {
+	if err := c.check(); err != nil {
+		return nil
+	}
+	return c.hub
+}
 
 // Store exposes the active persistence backend.
-func (c *Client) Store() store.Store { return c.hub.Store }
+func (c *Client) Store() store.Store {
+	if err := c.check(); err != nil {
+		return nil
+	}
+	return c.hub.Store
+}
 
 // Close releases resources owned by this client (never closes a shared DB).
 func (c *Client) Close() error {

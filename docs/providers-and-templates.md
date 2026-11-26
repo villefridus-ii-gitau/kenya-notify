@@ -90,6 +90,23 @@ the HTTP status, whether a retry is sensible (`provider.IsRetryable`), and a
 redacted, single-line message. Upstream bodies are never stored verbatim, so
 recipient PII and tokens cannot leak into logs.
 
+## Defensive defaults
+
+The library is built for callers who get it wrong:
+
+- Provider names are case/space/punctuation insensitive and accept common
+  aliases (`"Africa's Talking"`, `"whatsapp"`, `"zoho"`, `"safaricom"`).
+  Unrecognized names return a `did you mean ...?` suggestion instead of a
+  cryptic failure.
+- Channel and category typos (`"smss"`, `"promotinol"`) are rejected with
+  suggestions; a phone number on the email channel, an empty push token and a
+  malformed Kenyan phone are rejected before anything is persisted.
+- Nil clients, nil contexts, nil option structs and empty webhook payloads are
+  handled without panics.
+- A setup with no transports is rejected — it will never silently fall back to
+  the in-memory sandbox and make fake "sent" messages look real. Sandbox mocks
+  are only used by `kenyanotify.New()` with no providers.
+
 Setup is **strict**: every selected provider declares the credential keys it
 accepts (also returned in `AvailableProviders()` as `allows`). Missing required
 keys and misplaced keys are both rejected up front. For example, selecting

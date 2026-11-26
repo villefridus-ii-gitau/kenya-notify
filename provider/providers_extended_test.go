@@ -287,6 +287,39 @@ func TestWhatsAppTemplatesAndWebhook(t *testing.T) {
 	}
 }
 
+func TestProviderNameNormalizationAndSuggestions(t *testing.T) {
+	cases := map[string]string{
+		"Africa's Talking": "africastalking",
+		"  TextSMS ":       "textsms",
+		"WHATSAPP":         "whatsappcloud",
+		"zoho":             "zohomail",
+		"meta":             "whatsappcloud",
+		"safaricom":        "safaricomsms",
+	}
+	for raw, want := range cases {
+		if got := NormalizeProviderName(raw); got != want {
+			t.Errorf("NormalizeProviderName(%q) = %q, want %q", raw, got, want)
+		}
+		if _, ok := LookupCatalog(raw); !ok {
+			t.Errorf("LookupCatalog(%q) should resolve", raw)
+		}
+	}
+	for raw, want := range map[string]string{"zoho": "zoho_mail", "safaricom": "safaricom_sms", "meta": "whatsapp_cloud"} {
+		if got := CanonicalName(raw); got != want {
+			t.Errorf("CanonicalName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if got := SuggestProviderName("txtsms"); got != "textsms" {
+		t.Errorf("suggest txtsms = %q", got)
+	}
+	if got := SuggestProviderName("resnd"); got != "resend" {
+		t.Errorf("suggest resnd = %q", got)
+	}
+	if got := SuggestProviderName("completely-unrelated"); got != "" {
+		t.Errorf("unexpected suggestion: %q", got)
+	}
+}
+
 func TestResolveWhatsAppPhoneNumberID(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer meta_key" {
@@ -298,6 +331,25 @@ func TestResolveWhatsAppPhoneNumberID(t *testing.T) {
 	id, err := ResolveWhatsAppPhoneNumberID(context.Background(), "meta_key", srv.URL)
 	if err != nil || id != "104591827364510" {
 		t.Fatalf("resolve phone number id: %q err=%v", id, err)
+	}
+}
+
+func TestMisconfiguredProvidersFailClosed(t *testing.T) {
+	ctx := context.Background()
+	if _, err := NewGenericSMS(GenericSMSConfig{Name: "gw", Endpoint: "https://example.com"}); CodeOf(err) != ErrInvalidConfig {
+		t.Fatalf("generic gateway without message/to fields: %v", err)
+	}
+	at := NewAfricasTalkingSMS(AfricasTalkingConfig{})
+	if _, err := at.Send(ctx, DispatchRequest{Recipient: "0712345678", Body: "x"}); CodeOf(err) != ErrInvalidConfig {
+		t.Fatalf("Africa's Talking without credentials: %v", err)
+	}
+	saf := NewSafaricomSMS(SafaricomSMSConfig{})
+	if _, err := saf.Send(ctx, DispatchRequest{Recipient: "0712345678", Body: "x"}); CodeOf(err) != ErrInvalidConfig {
+		t.Fatalf("Safaricom without endpoint: %v", err)
+	}
+	em := NewEmailProvider(EmailConfig{HTTPEndpoint: "https://example.com"})
+	if _, err := em.Send(ctx, DispatchRequest{Recipient: "jane@example.co.ke", Body: "x"}); CodeOf(err) != ErrInvalidConfig {
+		t.Fatalf("email without From: %v", err)
 	}
 }
 

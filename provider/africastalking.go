@@ -44,6 +44,12 @@ func (a *AfricasTalkingSMS) Channel() store.Channel { return store.ChannelSMS }
 
 // Send transmits an SMS via Africa's Talking POST /version1/messaging.
 func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
+	if strings.TrimSpace(a.cfg.Username) == "" {
+		return nil, configError(a.Name(), store.ChannelSMS, "Username is required")
+	}
+	if strings.TrimSpace(a.cfg.APIKey) == "" {
+		return nil, configError(a.Name(), store.ChannelSMS, "APIKey is required")
+	}
 	e164, _, _, err := phone.Normalize(req.Recipient)
 	if err != nil {
 		return nil, err

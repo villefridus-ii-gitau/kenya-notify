@@ -37,6 +37,9 @@ func (s *SafaricomSMS) Name() string           { return "safaricom_sms" }
 func (s *SafaricomSMS) Channel() store.Channel { return store.ChannelSMS }
 
 func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
+	if strings.TrimSpace(s.cfg.Endpoint) == "" {
+		return nil, configError(s.Name(), store.ChannelSMS, "Endpoint is required")
+	}
 	_, msisdn, _, err := phone.Normalize(req.Recipient)
 	if err != nil {
 		return nil, err

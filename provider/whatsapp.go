@@ -50,6 +50,9 @@ type WhatsAppCloud struct {
 // NewWhatsAppCloud builds a Meta Cloud API provider. Credentials are checked
 // on first Send; NewWhatsAppCloudValidated checks them eagerly for setup flows.
 func NewWhatsAppCloud(cfg WhatsAppConfig) *WhatsAppCloud {
+	cfg.AccessToken = strings.TrimSpace(cfg.AccessToken)
+	cfg.PhoneNumberID = strings.TrimSpace(cfg.PhoneNumberID)
+	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://graph.facebook.com/v19.0"
 	}
@@ -75,6 +78,9 @@ func (w *WhatsAppCloud) validate() error {
 	}
 	if strings.TrimSpace(w.cfg.AccessToken) == "" {
 		issues = append(issues, "AccessToken (Meta API key) is required")
+	}
+	if !strings.HasPrefix(w.cfg.BaseURL, "https://") && !strings.HasPrefix(w.cfg.BaseURL, "http://") {
+		issues = append(issues, "BaseURL must be an absolute http(s) URL")
 	}
 	if len(issues) > 0 {
 		return configError(w.Name(), store.ChannelWhatsApp, strings.Join(issues, "; "))

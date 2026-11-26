@@ -41,6 +41,9 @@ func (e *EmailProvider) Name() string           { return "email" }
 func (e *EmailProvider) Channel() store.Channel { return store.ChannelEmail }
 
 func (e *EmailProvider) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
+	if strings.TrimSpace(e.cfg.From) == "" {
+		return nil, configError(e.Name(), store.ChannelEmail, "From address is required")
+	}
 	if !strings.Contains(req.Recipient, "@") {
 		return nil, fmt.Errorf("invalid email recipient %q", req.Recipient)
 	}

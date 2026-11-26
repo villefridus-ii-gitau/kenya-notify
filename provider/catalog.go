@@ -135,13 +135,121 @@ func CatalogChannel(ch store.Channel) []CatalogEntry {
 	return out
 }
 
-// LookupCatalog finds a provider by canonical name.
+// LookupCatalog finds a provider by canonical name. Common spellings, casing,
+// punctuation and whitespace are accepted.
 func LookupCatalog(name string) (CatalogEntry, bool) {
-	n := strings.ToLower(strings.TrimSpace(name))
+	n := NormalizeProviderName(name)
 	for _, e := range catalog {
-		if e.Name == n {
+		if NormalizeProviderName(e.Name) == n {
 			return e, true
 		}
 	}
 	return CatalogEntry{}, false
+}
+
+// providerAliases maps colloquial or abbreviated names to canonical entries.
+var providerAliases = map[string]string{
+	"at": "africastalking", "africastalkingsms": "africastalking",
+	"safaricom": "safaricom_sms", "textsmske": "textsms",
+	"celcomafrica": "celcom", "mobilesasa": "mobilesasa",
+	"zoho": "zoho_mail", "zohomail": "zoho_mail",
+	"whatsapp": "whatsapp_cloud", "whatsappcloud": "whatsapp_cloud",
+	"meta": "whatsapp_cloud", "metawhatsapp": "whatsapp_cloud", "waba": "whatsapp_cloud",
+	"twiliosms": "twilio", "generic": "generic_sms", "httpsms": "generic_sms",
+	"email": "email_http", "httemail": "email_http", "robil": "robilworld",
+}
+
+func foldName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	b := make([]rune, 0, len(s))
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b = append(b, r)
+		}
+	}
+	return string(b)
+}
+
+// NormalizeProviderName folds a user-supplied name into a stable lookup key:
+// lowercase, no punctuation/whitespace, common aliases resolved. The result
+// is the folded form of the canonical catalog name, not the display name.
+func NormalizeProviderName(raw string) string {
+	s := foldName(raw)
+	if alias, ok := providerAliases[s]; ok {
+		return foldName(alias)
+	}
+	return s
+}
+
+// CanonicalName returns the catalog's display name for raw (e.g. "safaricom"
+// becomes "safaricom_sms"), or the folded key when no entry matches.
+func CanonicalName(raw string) string {
+	if e, ok := LookupCatalog(raw); ok {
+		return e.Name
+	}
+	return NormalizeProviderName(raw)
+}
+
+// SuggestNearest returns the closest candidate to value, or "" when nothing
+// is close enough. It powers typo hints for provider and channel names.
+func SuggestNearest(value string, candidates []string) string {
+	v := NormalizeProviderName(value)
+	best, bestDist := "", 1<<30
+	for _, c := range candidates {
+		d := levenshtein(v, NormalizeProviderName(c))
+		if d < bestDist {
+			best, bestDist = c, d
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	threshold := 3
+	if len(v)/2 > threshold {
+		threshold = len(v) / 2
+	}
+	if bestDist > threshold {
+		return ""
+	}
+	return best
+}
+
+// SuggestProviderName suggests the closest catalog name for a typo.
+func SuggestProviderName(name string) string {
+	var candidates []string
+	for _, e := range catalog {
+		candidates = append(candidates, e.Name)
+	}
+	return SuggestNearest(name, candidates)
+}
+
+func levenshtein(a, b string) int {
+	la, lb := len(a), len(b)
+	prev := make([]int, lb+1)
+	cur := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min3(cur[j-1]+1, prev[j]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[lb]
+}
+
+func min3(a, b, c int) int {
+	if b < a {
+		a = b
+	}
+	if c < a {
+		a = c
+	}
+	return a
 }

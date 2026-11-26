@@ -14,6 +14,30 @@ import (
 	"github.com/kenya-notify/kenya-notify/templates"
 )
 
+func TestNilContextIsSafe(t *testing.T) {
+	st := nosql.NewMemoryStore()
+	aud := audit.NewLogger(st)
+	tpl := templates.NewRegistry(st)
+	guard := compliance.NewGuard(st, aud, 0)
+	eng := New(st, tpl, guard, aud, nil)
+	eng.RegisterProvider(provider.NewMockProvider(store.ChannelSMS, "mock_sms"))
+
+	msg, err := eng.Send(nil, SendRequest{
+		TenantID: "t", Recipient: "0712345678", Channel: store.ChannelSMS, Body: "hi",
+	})
+	if err != nil || msg.Status != store.StatusSent {
+		t.Fatalf("nil ctx send: %+v err=%v", msg, err)
+	}
+	if _, _, err := eng.IngestDeliveryReport(nil, "t", &provider.DeliveryReport{
+		Provider: "mock_sms", ProviderMessageID: msg.ProviderMessageID, Status: store.StatusDelivered,
+	}); err != nil {
+		t.Fatalf("nil ctx DLR: %v", err)
+	}
+	if _, err := eng.ProcessScheduled(nil, "t", time.Now()); err != nil {
+		t.Fatalf("nil ctx scheduler: %v", err)
+	}
+}
+
 func TestFallbackIdempotencyQuietHoursAndStopWebhook(t *testing.T) {
 	ctx := context.Background()
 	st := nosql.NewMemoryStore()

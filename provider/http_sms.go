@@ -125,7 +125,22 @@ func (g *GenericSMS) validate() error {
 	default:
 		return configError(g.cfg.Name, store.ChannelSMS, fmt.Sprintf("unsupported phone format %q", g.cfg.PhoneFormat))
 	}
+	if g.cfg.MessageField == "" && !hasPlaceholder(g.cfg.Fields, "{message}") {
+		return configError(g.cfg.Name, store.ChannelSMS, "MessageField or a field containing {message} is required")
+	}
+	if g.cfg.ToField == "" && !hasPlaceholder(g.cfg.Fields, "{to}") {
+		return configError(g.cfg.Name, store.ChannelSMS, "ToField or a field containing {to} is required")
+	}
 	return nil
+}
+
+func hasPlaceholder(fields map[string]any, token string) bool {
+	for _, v := range fields {
+		if s, ok := v.(string); ok && strings.Contains(s, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *GenericSMS) Name() string           { return g.cfg.Name }

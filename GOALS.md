@@ -23,4 +23,7 @@ international providers (including Twilio and email APIs). Work until achieved.
 - [x] Good, structured, PII-safe error reporting (`provider.Error`) across all transports.
 - [x] Exposed through the top-level package and `sdk/go`; documented in README and
       `docs/providers-and-templates.md`.
+- [x] Defensive misuse handling: name/channel/category typo hints, credential
+      typo hints, strict channel/recipient checks, nil-safety and no silent
+      sandbox fallback in `NewSetup`.
 - [x] Final verification: `go vet ./...` and `go test -race ./...` pass.

@@ -97,6 +97,10 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.Hub == nil {
+		writeError(w, http.StatusInternalServerError, "kenya-notify: server has no hub")
+		return
+	}
 	h := http.Handler(s.mux)
 	h = s.securityHeaders(h)
 	h = s.limitBody(h)

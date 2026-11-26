@@ -113,9 +113,18 @@ func (e *Engine) RegisterProvider(p provider.Provider) {
 	e.providers[ch] = append(e.providers[ch], p)
 }
 
+// safeContext keeps a nil caller context from panicking inside an HTTP transport.
+func safeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // Send validates, renders, compliance-checks, and delivers (or schedules) req across
 // its primary channel and any configured fallback channels.
 func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, error) {
+	ctx = safeContext(ctx)
 	if req.TenantID == "" || strings.TrimSpace(req.Recipient) == "" {
 		return nil, fmt.Errorf("tenant_id and recipient are required")
 	}
@@ -331,6 +340,7 @@ func (e *Engine) SendBatch(ctx context.Context, reqs []SendRequest) ([]*store.Me
 
 // ProcessScheduled dispatches due StatusScheduled messages whose ScheduledFor <= now.
 func (e *Engine) ProcessScheduled(ctx context.Context, tenantID string, now time.Time) (int, error) {
+	ctx = safeContext(ctx)
 	list, err := e.store.ListMessages(ctx, store.Filter{TenantID: tenantID, Status: store.StatusScheduled})
 	if err != nil {
 		return 0, err
@@ -348,6 +358,7 @@ func (e *Engine) ProcessScheduled(ctx context.Context, tenantID string, now time
 
 // IngestDeliveryReport processes provider DLRs and inbound replies (including Kenyan STOP/TOKA opt-outs).
 func (e *Engine) IngestDeliveryReport(ctx context.Context, tenantID string, rep *provider.DeliveryReport) (*store.Message, *store.OptOutRecord, error) {
+	ctx = safeContext(ctx)
 	if rep == nil {
 		return nil, nil, fmt.Errorf("nil delivery report")
 	}

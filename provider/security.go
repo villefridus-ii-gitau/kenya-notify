@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/kenya-notify/kenya-notify/redaction"
 )
 
 // MaxResponseBytes bounds the amount of data read from an upstream provider
@@ -69,11 +67,5 @@ func readResponse(r io.Reader) ([]byte, error) {
 // which may contain recipient PII or credentials. Output is redacted, collapsed
 // to one line and truncated.
 func safeHTTPError(name string, status int, body []byte) error {
-	msg := redaction.RedactString(string(body))
-	msg = strings.Join(strings.Fields(msg), " ")
-	const max = 256
-	if len(msg) > max {
-		msg = msg[:max] + "...(truncated)"
-	}
-	return fmt.Errorf("%s HTTP %d: %s", name, status, msg)
+	return fmt.Errorf("%s HTTP %d: %s", name, status, safeHTTPMessage(body))
 }

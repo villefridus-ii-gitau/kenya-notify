@@ -1,0 +1,33 @@
+package sdk
+
+// One-line setup is mirrored here for callers that depend on sdk/go instead of
+// the root import path. Both facades share the same implementation.
+
+import (
+	"context"
+
+	kn "github.com/kenya-notify/kenya-notify"
+	"github.com/kenya-notify/kenya-notify/provider"
+)
+
+type (
+	WhatsAppSetup = kn.WhatsAppSetup
+	ProviderSetup = kn.ProviderSetup
+	SetupConfig   = kn.SetupConfig
+	SetupError    = kn.SetupError
+	QuickConfig   = kn.QuickConfig
+)
+
+// NewSetup builds a client from Meta credentials + chosen SMS/email providers.
+func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) { return kn.NewSetup(cfg, opts...) }
+
+// QuickStart wires WhatsApp + chosen SMS/email transports in one call.
+func QuickStart(cfg QuickConfig, opts ...Option) (*Client, error) { return kn.QuickStart(cfg, opts...) }
+
+// AvailableProviders lists every selectable provider and its credentials.
+func AvailableProviders() []provider.CatalogEntry { return kn.AvailableProviders() }
+
+// ResolveWhatsAppPhoneNumberID discovers the WABA number ID from a Meta token.
+func ResolveWhatsAppPhoneNumberID(ctx context.Context, token, baseURL string) (string, error) {
+	return kn.ResolveWhatsAppPhoneNumberID(ctx, token, baseURL)
+}

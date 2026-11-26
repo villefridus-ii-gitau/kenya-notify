@@ -465,11 +465,39 @@ func (s *Server) handleWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
 		Status            string `json:"status"`
 		Recipient         string `json:"recipient"`
 		Text              string `json:"text"`
+		Object            string `json:"object"`
+		Entry             []any  `json:"entry"`
 	}
 	_ = json.Unmarshal(raw, &body)
 	if body.TenantID == "" {
 		body.TenantID = r.URL.Query().Get("tenant_id")
 	}
+	if body.TenantID == "" {
+		body.TenantID = "default"
+	}
+
+	// Native Meta Cloud webhooks wrap one or more status/inbound events in
+	// "entry[].changes[].value". Parse every event instead of assuming a flat
+	// test payload.
+	if body.Object == "whatsapp_business_account" || len(body.Entry) > 0 {
+		reports, err := provider.ParseWhatsAppWebhook(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		results := make([]any, 0, len(reports))
+		for _, rep := range reports {
+			msg, opt, err := s.Hub.Engine.IngestDeliveryReport(r.Context(), body.TenantID, rep)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			results = append(results, map[string]any{"message": msg, "optout": opt})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+		return
+	}
+
 	msg, opt, err := s.Hub.Engine.IngestDeliveryReport(r.Context(), body.TenantID, &provider.DeliveryReport{
 		Provider: "whatsapp_cloud", ProviderMessageID: body.ProviderMessageID,
 		Status: store.MessageStatus(body.Status), Recipient: body.Recipient, InboundText: body.Text,

@@ -156,6 +156,12 @@ func SignWhatsAppPayload(secret string, body []byte) string {
 	return provider.SignWhatsAppPayload(secret, body)
 }
 
+// ResolveWhatsAppPhoneNumberID discovers the WABA phone-number ID from a Meta
+// access token, so a caller holding only the key can call QuickStart.
+func ResolveWhatsAppPhoneNumberID(ctx context.Context, accessToken, baseURL string) (string, error) {
+	return provider.ResolveWhatsAppPhoneNumberID(ctx, accessToken, baseURL)
+}
+
 // AllRoutes lists the predefined HTTP routes.
 func AllRoutes() []routes.RouteSpec { return routes.AllRoutes() }
 

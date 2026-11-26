@@ -13,6 +13,7 @@ import (
 	"github.com/kenya-notify/kenya-notify/engine"
 	"github.com/kenya-notify/kenya-notify/notify"
 	"github.com/kenya-notify/kenya-notify/phone"
+	"github.com/kenya-notify/kenya-notify/provider"
 	"github.com/kenya-notify/kenya-notify/routes"
 	"github.com/kenya-notify/kenya-notify/store"
 	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
@@ -42,6 +43,22 @@ func main() {
 		e164, msisdn, car, err := phone.Normalize(*num)
 		must(err)
 		printJSON(map[string]any{"e164": e164, "msisdn": msisdn, "carrier": car, "masked": phone.Mask(e164)})
+
+	case "providers":
+		fs := flag.NewFlagSet("providers", flag.ExitOnError)
+		channel := fs.String("channel", "all", "Filter by channel (sms, whatsapp, email)")
+		_ = fs.Parse(os.Args[2:])
+		list := provider.Catalog()
+		if *channel != "all" {
+			var filtered []provider.CatalogEntry
+			for _, e := range list {
+				if string(e.Channel) == *channel {
+					filtered = append(filtered, e)
+				}
+			}
+			list = filtered
+		}
+		printJSON(list)
 
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ExitOnError)
@@ -163,6 +180,7 @@ func printUsage() {
 
 Usage:
   kenya-notify routes [--category all|system|messages|templates|optouts|webhooks|audit]
+  kenya-notify providers [--channel all|sms|whatsapp|email]
   kenya-notify normalize --phone 0712345678
   kenya-notify migrate --db-dialect sqlite --db-dsn notify.db --table-prefix kn_
   kenya-notify send --to 0712345678 --channel sms --body "Hello from Kenya Notify"

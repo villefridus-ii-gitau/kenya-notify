@@ -26,4 +26,7 @@ international providers (including Twilio and email APIs). Work until achieved.
 - [x] Defensive misuse handling: name/channel/category typo hints, credential
       typo hints, strict channel/recipient checks, nil-safety and no silent
       sandbox fallback in `NewSetup`.
+- [x] Beginner documentation: README rewritten as an entry point, plus
+      `docs/getting-started.md`, `docs/troubleshooting.md` and rewritten guides
+      for packages, providers, compliance, API/CLI, SDKs and architecture.
 - [x] Final verification: `go vet ./...` and `go test -race ./...` pass.

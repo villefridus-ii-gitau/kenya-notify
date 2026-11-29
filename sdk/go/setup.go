@@ -31,3 +31,9 @@ func AvailableProviders() []provider.CatalogEntry { return kn.AvailableProviders
 func ResolveWhatsAppPhoneNumberID(ctx context.Context, token, baseURL string) (string, error) {
 	return kn.ResolveWhatsAppPhoneNumberID(ctx, token, baseURL)
 }
+
+// IsRetryable reports whether a provider failure is likely temporary.
+func IsRetryable(err error) bool { return kn.IsRetryable(err) }
+
+// ErrorCodeOf returns a short label such as "authentication_failed".
+func ErrorCodeOf(err error) string { return kn.ErrorCodeOf(err) }

@@ -60,6 +60,8 @@ type (
 	Category           = store.Category
 	MessageStatus      = store.MessageStatus
 	Provider           = provider.Provider
+	ProviderError      = provider.Error
+	ErrorCode          = provider.ErrorCode
 	DispatchRequest    = provider.DispatchRequest
 	DispatchResult     = provider.DispatchResult
 	DeliveryReport     = provider.DeliveryReport
@@ -162,6 +164,14 @@ func SignWhatsAppPayload(secret string, body []byte) string {
 func ResolveWhatsAppPhoneNumberID(ctx context.Context, accessToken, baseURL string) (string, error) {
 	return provider.ResolveWhatsAppPhoneNumberID(ctx, accessToken, baseURL)
 }
+
+// IsRetryable reports whether err is a likely temporary provider failure that
+// is safe to retry. It works with any error returned by this library.
+func IsRetryable(err error) bool { return provider.IsRetryable(err) }
+
+// ErrorCodeOf returns a short machine-readable label for err, such as
+// "authentication_failed" or "rate_limited". Returns "unknown" for plain errors.
+func ErrorCodeOf(err error) string { return string(provider.CodeOf(err)) }
 
 // AllRoutes lists the predefined HTTP routes.
 func AllRoutes() []routes.RouteSpec { return routes.AllRoutes() }

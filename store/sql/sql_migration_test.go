@@ -42,6 +42,17 @@ func TestLegacySchemaUpgradeAndIndexedQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_, err = raw.ExecContext(ctx, `CREATE TABLE kn_optouts (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload TEXT NOT NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optout := store.OptOutRecord{ID: "opt_legacy", TenantID: "gck", Recipient: "(0712) 345-678", Channel: "all", Active: true}
+	optoutJSON, _ := json.Marshal(optout)
+	if _, err := raw.ExecContext(ctx, `INSERT INTO kn_optouts (id, tenant_id, ref_key, payload) VALUES (?, ?, ?, ?)`,
+		"gck::opt_legacy", "gck", optout.Recipient, string(optoutJSON)); err != nil {
+		t.Fatal(err)
+	}
+
 	st, err := sqlstore.Open("sqlite3", dsn, sqlstore.Options{}) // alias accepted
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +63,9 @@ func TestLegacySchemaUpgradeAndIndexedQueries(t *testing.T) {
 	}
 	if err := st.Migrate(ctx); err != nil { // idempotent re-migration
 		t.Fatalf("second Migrate: %v", err)
+	}
+	if got, err := st.GetActiveOptOut(ctx, "gck", "+254712345678", "sms"); err != nil || got.ID != optout.ID {
+		t.Fatalf("legacy opt-out lookup: %+v %v", got, err)
 	}
 
 	var status, recipient, createdAt string

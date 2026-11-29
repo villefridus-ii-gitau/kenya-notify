@@ -3,10 +3,10 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/kenya-notify/kenya-notify/api"
@@ -15,6 +15,84 @@ import (
 	"github.com/kenya-notify/kenya-notify/provider"
 	"github.com/kenya-notify/kenya-notify/store"
 )
+
+func TestLiveAPIRequiresAuthorizationAndSandboxVerificationIsIsolated(t *testing.T) {
+	sms := provider.NewMockProvider(store.ChannelSMS, "test_live_sms")
+	hub, err := notify.New(notify.Config{Providers: []provider.Provider{sms}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	path := "/v1/messages"
+	send := []byte(`{"tenant_id":"test","recipient":"0712345678","body":"hello"}`)
+	if rec := doRaw(api.NewServer(hub), http.MethodPost, path, send, nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("live API without an access control configuration: %d", rec.Code)
+	}
+	mux := http.NewServeMux()
+	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "/notify", HTTPBearerToken: "test-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doRaw(mux, http.MethodPost, "/notify"+path, send, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated send: %d %s", rec.Code, rec.Body.String())
+	}
+	authorized := map[string]string{"Authorization": "Bearer test-token"}
+	if rec := doRaw(mux, http.MethodPost, "/notify"+path, send, authorized); rec.Code != http.StatusCreated {
+		t.Fatalf("authenticated send: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := doRaw(mux, http.MethodPost, "/notify/v1/verify/run", nil, authorized)
+	var result struct{ Passed bool }
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || !result.Passed || sms.SentCount() != 1 {
+		t.Fatalf("verification result: %d %s, live sends: %d", rec.Code, rec.Body.String(), sms.SentCount())
+	}
+	for _, path := range []string{"/notify/v1/webhooks/generic", "/notify/v1/webhooks/africastalking", "/notify/v1/webhooks/whatsapp"} {
+		if rec := doRaw(mux, http.MethodPost, path, []byte("{}"), nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("callback with no configured secret: %s returned %d", path, rec.Code)
+		}
+	}
+}
+
+func TestJSONLimitsAndPagination(t *testing.T) {
+	hub, err := notify.New(notify.Config{WebhookMaxBodyBytes: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	srv := api.NewServer(hub)
+	for _, path := range []string{"/v1/messages", "/v1/messages/process-scheduled", "/v1/verify/run"} {
+		rec := doRaw(srv, http.MethodPost, path, []byte("{} {}"), nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("trailing JSON for %s: %d", path, rec.Code)
+		}
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(bytes.Repeat([]byte{' '}, 129)))
+	request.ContentLength = -1
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, request)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("streamed body limit: %d", rec.Code)
+	}
+	for _, body := range []string{"first", "second"} {
+		requestBody, _ := json.Marshal(engine.SendRequest{TenantID: "test", Recipient: "0712345678", Body: body})
+		if rec := doRaw(srv, http.MethodPost, "/v1/messages", requestBody, nil); rec.Code != http.StatusCreated {
+			t.Fatalf("seed send: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	var page struct {
+		Messages   []*store.Message
+		NextOffset int `json:"next_offset"`
+	}
+	rec = doRaw(srv, http.MethodGet, "/v1/messages?tenant_id=test&limit=1", nil, nil)
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
+		len(page.Messages) != 1 || page.Messages[0].Body != "first" || page.NextOffset != 1 {
+		t.Fatalf("first page: %d %s", rec.Code, rec.Body.String())
+	}
+	page.NextOffset = 0
+	rec = doRaw(srv, http.MethodGet, "/v1/messages?tenant_id=test&limit=1&offset=1", nil, nil)
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
+		len(page.Messages) != 1 || page.Messages[0].Body != "second" || page.NextOffset != 0 {
+		t.Fatalf("last page: %d %s", rec.Code, rec.Body.String())
+	}
+}
 
 func doRaw(h http.Handler, method, target string, body []byte, headers map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, bytes.NewReader(body))
@@ -30,6 +108,7 @@ func TestWebhookSecretsBodyLimitAndHeaders(t *testing.T) {
 	hub, err := notify.New(notify.Config{
 		AutoMigrate: true, SeedDefaultTemplates: true, SeedTenantID: "gck",
 		WebhookSecrets: notify.WebhookSecrets{
+			TenantID:             "gck",
 			AfricasTalkingSecret: "at_secret", GenericSecret: "gen_secret",
 			WhatsAppAppSecret: "wa_secret", WhatsAppVerifyToken: "verify-token",
 		},
@@ -48,7 +127,7 @@ func TestWebhookSecretsBodyLimitAndHeaders(t *testing.T) {
 	}
 
 	// Africa's Talking: unsigned rejected, correctly signed accepted.
-	form := url.Values{"id": {"ATX_1"}, "status": {"Delivered"}, "phoneNumber": {"+254712345678"}}
+	form := url.Values{"id": {"ATX_1"}, "text": {"STOP"}, "from": {"+254712345678"}}
 	body := []byte(form.Encode())
 	if rec := doRaw(srv, http.MethodPost, "/v1/webhooks/africastalking?tenant_id=gck", body, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for unsigned AT webhook, got %d %s", rec.Code, rec.Body.String())
@@ -56,6 +135,9 @@ func TestWebhookSecretsBodyLimitAndHeaders(t *testing.T) {
 	sig := map[string]string{"X-Kenya-Notify-Signature": provider.SignSharedSecret("at_secret", body)}
 	if rec := doRaw(srv, http.MethodPost, "/v1/webhooks/africastalking?tenant_id=gck", body, sig); rec.Code != 200 {
 		t.Fatalf("expected 200 for signed AT webhook, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRaw(srv, http.MethodPost, "/v1/webhooks/africastalking?tenant_id=other", body, sig); rec.Code != http.StatusBadRequest {
+		t.Fatalf("callback tenant mismatch: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Generic webhook: HMAC over exact raw bytes is required.
@@ -84,6 +166,7 @@ func TestWhatsAppVerifyTokenAndSignature(t *testing.T) {
 	hub, err := notify.New(notify.Config{
 		AutoMigrate: true,
 		WebhookSecrets: notify.WebhookSecrets{
+			TenantID:          "gck",
 			WhatsAppAppSecret: "wa_secret", WhatsAppVerifyToken: "verify-token",
 		},
 	})
@@ -96,7 +179,7 @@ func TestWhatsAppVerifyTokenAndSignature(t *testing.T) {
 	if rec := doRaw(srv, http.MethodGet, "/v1/webhooks/whatsapp?hub.challenge=abc&hub.verify_token=bad", nil, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for bad verify token, got %d", rec.Code)
 	}
-	if rec := doRaw(srv, http.MethodGet, "/v1/webhooks/whatsapp?hub.challenge=abc&hub.verify_token=verify-token", nil, nil); rec.Code != 200 || rec.Body.String() != "abc" {
+	if rec := doRaw(srv, http.MethodGet, "/v1/webhooks/whatsapp?hub.mode=subscribe&hub.challenge=abc&hub.verify_token=verify-token", nil, nil); rec.Code != 200 || rec.Body.String() != "abc" {
 		t.Fatalf("expected challenge echo, got %d %q", rec.Code, rec.Body.String())
 	}
 
@@ -110,9 +193,9 @@ func TestWhatsAppVerifyTokenAndSignature(t *testing.T) {
 	}
 }
 
-func TestCrossTenantDeliveryReportRejected(t *testing.T) {
+func TestDeliveryReportsAreScopedAndMonotonic(t *testing.T) {
 	ctx := context.Background()
-	hub, err := notify.New(notify.Config{AutoMigrate: true})
+	hub, err := notify.New(notify.Config{WebhookSecrets: notify.WebhookSecrets{GenericSecret: "test-secret"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,21 +209,27 @@ func TestCrossTenantDeliveryReportRejected(t *testing.T) {
 		t.Fatalf("seed send failed: %+v %v", msg, err)
 	}
 
-	evil := []byte(`{"tenant_id":"tenant-b","provider":"mock_sms","provider_message_id":"` + msg.ProviderMessageID + `","status":"delivered"}`)
-	if rec := doRaw(srv, http.MethodPost, "/v1/webhooks/generic", evil, nil); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "another tenant") {
-		t.Fatalf("expected cross-tenant rejection, got %d %s", rec.Code, rec.Body.String())
+	deliver := func(tenant, name string, status store.MessageStatus, want int) {
+		t.Helper()
+		body := []byte(`{"tenant_id":"` + tenant + `","provider":"` + name + `","provider_message_id":"` + msg.ProviderMessageID + `","status":"` + string(status) + `"}`)
+		signature := map[string]string{"X-Kenya-Notify-Signature": provider.SignSharedSecret("test-secret", body)}
+		rec := doRaw(srv, http.MethodPost, "/v1/webhooks/generic", body, signature)
+		if rec.Code != want || (want == 200 && rec.Body.String() != "{\"accepted\":1}\n") {
+			t.Fatalf("receipt acknowledgement: %d %s", rec.Code, rec.Body.String())
+		}
 	}
+	deliver("tenant-b", msg.Provider, store.StatusDelivered, http.StatusServiceUnavailable)
+	deliver("tenant-a", "unrelated-provider", store.StatusDelivered, http.StatusServiceUnavailable)
 	stored, err := hub.Store.GetMessage(ctx, "tenant-a", msg.ID)
 	if err != nil || stored.Status != store.StatusSent {
 		t.Fatalf("cross-tenant webhook mutated message: %+v %v", stored, err)
 	}
 
-	good := []byte(`{"tenant_id":"tenant-a","provider":"mock_sms","provider_message_id":"` + msg.ProviderMessageID + `","status":"delivered"}`)
-	if rec := doRaw(srv, http.MethodPost, "/v1/webhooks/generic", good, nil); rec.Code != 200 {
-		t.Fatalf("expected owner webhook accepted, got %d %s", rec.Code, rec.Body.String())
-	}
+	deliver("tenant-a", msg.Provider, store.StatusRead, http.StatusOK)
+	deliver("tenant-a", msg.Provider, store.StatusDelivered, http.StatusOK)
+	deliver("tenant-a", msg.Provider, store.StatusFailed, http.StatusOK)
 	stored, err = hub.Store.GetMessage(ctx, "tenant-a", msg.ID)
-	if err != nil || stored.Status != store.StatusDelivered {
-		t.Fatalf("owner webhook did not update message: %+v %v", stored, err)
+	if err != nil || stored.Status != store.StatusRead || stored.DeliveredAt == nil {
+		t.Fatalf("receipt failed to advance or regressed: %+v %v", stored, err)
 	}
 }

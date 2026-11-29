@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from kenya_notify import (
@@ -13,6 +14,9 @@ from kenya_notify import (
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.headers.get("Authorization") != "Bearer test-token":
+            self._send(401, {"error": "authentication required"})
+            return
         p = self.path.split("?", 1)[0]
         if p == PREDEFINED_ROUTES["system.health"]:
             self._send(200, {"status": "ok"})
@@ -26,6 +30,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.headers.get("Authorization") != "Bearer test-token":
+            self._send(401, {"error": "authentication required"})
+            return
         p = self.path.split("?", 1)[0]
         if p == PREDEFINED_ROUTES["phone.normalize"]:
             self._send(200, {"e164": "+254712345678", "carrier": "safaricom"})
@@ -73,7 +80,10 @@ class TestKenyaNotifyPythonSDK(unittest.TestCase):
         self.assertIn("[REDACTED_ID]", red["note"])
 
     def test_http_client(self):
-        c = KenyaNotifyClient(self.url)
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            KenyaNotifyClient(self.url).health()
+        self.assertEqual(exc.exception.code, 401)
+        c = KenyaNotifyClient(self.url, api_token="test-token")
         self.assertEqual(c.health()["status"], "ok")
         self.assertEqual(c.normalize_phone("0712345678")["carrier"], "safaricom")
         self.assertEqual(c.send({"recipient": "0712345678", "body": "Hi"})["status"], "sent")

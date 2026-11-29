@@ -14,6 +14,16 @@ const (
 	ChannelPush     Channel = "push"
 )
 
+// Valid reports whether ch is a supported delivery channel.
+func (ch Channel) Valid() bool {
+	switch ch {
+	case ChannelSMS, ChannelWhatsApp, ChannelEmail, ChannelPush:
+		return true
+	default:
+		return false
+	}
+}
+
 // Category controls compliance enforcement (opt-out & CA promotional quiet hours).
 type Category string
 
@@ -23,6 +33,16 @@ const (
 	CategoryMarketing     Category = "marketing"
 	CategoryEmergency     Category = "emergency"
 )
+
+// Valid reports whether cat is a supported compliance category.
+func (cat Category) Valid() bool {
+	switch cat {
+	case CategoryTransactional, CategoryService, CategoryMarketing, CategoryEmergency:
+		return true
+	default:
+		return false
+	}
+}
 
 // MessageStatus tracks notification lifecycle.
 type MessageStatus string
@@ -140,5 +160,8 @@ type Filter struct {
 	Category  Category
 	Status    MessageStatus
 	Since     *time.Time
+	DueBefore *time.Time
+	ExcludeID string
 	Limit     int
+	Offset    int
 }

@@ -1,6 +1,8 @@
 module github.com/kenya-notify/kenya-notify
 
-go 1.26.0
+go 1.26.11
+
+toolchain go1.27.4
 
 require (
 	github.com/go-sql-driver/mysql v1.10.2

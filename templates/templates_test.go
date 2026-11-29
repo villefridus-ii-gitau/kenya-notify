@@ -8,6 +8,24 @@ import (
 	"github.com/kenya-notify/kenya-notify/store/nosql"
 )
 
+func TestSMSSegmentsForExtendedCharactersAndEmoji(t *testing.T) {
+	for _, tc := range []struct {
+		text     string
+		segments int
+		encoding string
+	}{
+		{strings.Repeat("é", 160), 1, "GSM-7"},
+		{strings.Repeat("€", 80), 1, "GSM-7"},
+		{strings.Repeat("€", 153), 3, "GSM-7"},
+		{strings.Repeat("🙂", 35), 1, "UCS-2"},
+		{strings.Repeat("🙂", 67), 3, "UCS-2"},
+	} {
+		if got, encoding, _ := CalculateSMSSegments(tc.text); got != tc.segments || encoding != tc.encoding {
+			t.Errorf("segment result = %d %s, want %d %s", got, encoding, tc.segments, tc.encoding)
+		}
+	}
+}
+
 func TestBilingualRenderAndSegments(t *testing.T) {
 	ctx := context.Background()
 	reg := NewRegistry(nosql.NewMemoryStore())

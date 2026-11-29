@@ -8,6 +8,9 @@ import (
 // ErrNotFound is returned when a record does not exist.
 var ErrNotFound = errors.New("record not found")
 
+// ErrAuditConflict signals that another writer already appended this sequence.
+var ErrAuditConflict = errors.New("audit sequence already exists")
+
 // Store defines the persistence contract shared across SQL and NoSQL backends.
 type Store interface {
 	Migrate(ctx context.Context) error
@@ -33,6 +36,21 @@ type Store interface {
 	AppendAudit(ctx context.Context, entry *AuditEntry) error
 	ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error)
 	LastAudit(ctx context.Context, tenantID string) (*AuditEntry, error)
+}
+
+// MessageStateStore optionally provides atomic delivery state changes.
+// InsertMessage returns false if that tenant and message ID already exist.
+// UpdateMessageIfCurrent returns false if status or scheduled time changed
+// since before was read. The before and after values identify the same message.
+type MessageStateStore interface {
+	InsertMessage(ctx context.Context, msg *Message) (bool, error)
+	UpdateMessageIfCurrent(ctx context.Context, before, after *Message) (bool, error)
+}
+
+// ProviderMessageStore optionally provides a tenant- and provider-scoped lookup
+// for the successful dispatch referenced by an incoming delivery receipt.
+type ProviderMessageStore interface {
+	GetProviderMessage(ctx context.Context, tenantID, provider, providerMsgID string) (*Message, error)
 }
 
 // SplitStore isolates immutable audit logs into a dedicated secondary database

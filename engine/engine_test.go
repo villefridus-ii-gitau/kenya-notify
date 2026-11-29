@@ -108,3 +108,62 @@ func TestFallbackIdempotencyQuietHoursAndStopWebhook(t *testing.T) {
 		t.Fatalf("expected 1 scheduled message dispatched, got %d err=%v", cnt, err)
 	}
 }
+
+func TestScheduledDeliveryRechecksQuietHoursAndOptOuts(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	now := time.Date(2026, 11, 25, 18, 0, 0, 0, compliance.EastAfricaTime)
+	guard := compliance.NewGuard(st, nil, 1)
+	eng := New(st, templates.NewRegistry(st), guard, nil, func() time.Time { return now })
+	sms := provider.NewMockProvider(store.ChannelSMS, "sms")
+	eng.RegisterProvider(sms)
+	due := now.Add(90 * time.Minute)
+	msg, err := eng.Send(ctx, SendRequest{
+		TenantID: "test", Recipient: "0712345678", Category: store.CategoryMarketing, Body: "Sale", ScheduleAt: &due,
+	})
+	if err != nil || msg.Status != store.StatusScheduled {
+		t.Fatalf("schedule: %+v %v", msg, err)
+	}
+	if count, err := eng.ProcessScheduled(ctx, "test", due); err != nil || count != 0 {
+		t.Fatalf("quiet hour dispatch: %d %v", count, err)
+	}
+	rescheduled, err := st.GetMessage(ctx, "test", msg.ID)
+	want := time.Date(2026, 11, 26, 7, 0, 0, 0, compliance.EastAfricaTime)
+	if err != nil || rescheduled.Status != store.StatusScheduled || !rescheduled.ScheduledFor.Equal(want) {
+		t.Fatalf("quiet hours did not defer: %+v %v", rescheduled, err)
+	}
+	if _, err := guard.RecordOptOut(ctx, "test", "254712345678", "all", "STOP", ""); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := eng.ProcessScheduled(ctx, "test", want); err != nil || count != 0 {
+		t.Fatalf("opted-out dispatch: %d %v", count, err)
+	}
+	blocked, err := st.GetMessage(ctx, "test", msg.ID)
+	if err != nil || blocked.Status != store.StatusBlocked || sms.SentCount() != 0 {
+		t.Fatalf("opt-out did not block scheduled delivery: %+v %v", blocked, err)
+	}
+}
+
+func TestFallbackChecksActualRecipient(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	clk := func() time.Time { return time.Date(2026, 11, 25, 10, 0, 0, 0, compliance.EastAfricaTime) }
+	guard := compliance.NewGuard(st, nil, 0)
+	eng := New(st, templates.NewRegistry(st), guard, nil, clk)
+	sms := provider.NewMockProvider(store.ChannelSMS, "sms")
+	sms.FailNext = 1
+	email := provider.NewMockProvider(store.ChannelEmail, "email")
+	eng.RegisterProvider(sms)
+	eng.RegisterProvider(email)
+	if _, err := guard.RecordOptOut(ctx, "test", "recipient@example.com", "email", "STOP", ""); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := eng.Send(ctx, SendRequest{
+		TenantID: "test", Recipient: "0712345678", Channel: store.ChannelSMS,
+		FallbackChannels: []store.Channel{" Email ", store.ChannelEmail}, Body: "Sale", Category: store.CategoryMarketing,
+		Metadata: map[string]any{"email": "Name <recipient@example.com>"},
+	})
+	if !errors.Is(err, compliance.ErrRecipientOptedOut) || msg == nil || email.SentCount() != 0 || len(msg.Attempts) != 2 {
+		t.Fatalf("opted-out fallback: %+v %v", msg, err)
+	}
+}

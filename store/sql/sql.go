@@ -1,5 +1,5 @@
 // Package sql implements store.Store over relational SQL databases including
-// PostgreSQL, MySQL/MariaDB, SQLite, SQL Server, and Oracle.
+// PostgreSQL, MySQL/MariaDB, and SQLite.
 //
 // It supports both:
 //   - Shared application database mode via NewFromStdDB(hostDB, opts) using a
@@ -16,14 +16,20 @@ import (
 	"context"
 	stdsql "database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/kenya-notify/kenya-notify/phone"
 	"github.com/kenya-notify/kenya-notify/store"
 	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers" // auto-register pg/mysql/sqlite drivers
+	"github.com/lib/pq"
+	"modernc.org/sqlite"
 )
 
 // Dialect selects SQL quoting, placeholder, and DDL conventions.
@@ -100,6 +106,11 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.Dialect == "" {
 		opts.Dialect = DialectPostgres
 	}
+	switch opts.Dialect {
+	case DialectPostgres, DialectMySQL, DialectSQLite:
+	default:
+		return opts, fmt.Errorf("unsupported SQL dialect %q", opts.Dialect)
+	}
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "kn_"
 	}
@@ -108,6 +119,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	}
 	if opts.SchemaName != "" && !safeIdent.MatchString(opts.SchemaName) {
 		return opts, fmt.Errorf("invalid schema name %q", opts.SchemaName)
+	}
+	if opts.SchemaName != "" && opts.Dialect != DialectPostgres {
+		return opts, fmt.Errorf("schema isolation requires PostgreSQL; use a table prefix with %s", opts.Dialect)
 	}
 	return opts, nil
 }
@@ -137,30 +151,36 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 		return nil, err
 	}
 	var driver string
-	switch dialect {
+	switch cleanOpts.Dialect {
 	case DialectPostgres:
 		driver = "postgres"
 	case DialectMySQL:
 		driver = "mysql"
 	case DialectSQLite:
 		driver = "sqlite"
-	case DialectSQLServer:
-		driver = "sqlserver"
-	case DialectOracle:
-		driver = "oracle"
-	default:
-		return nil, fmt.Errorf("unsupported SQL dialect %q", dialect)
+		// Give concurrent processes time to release a file lock.
+		base, query, _ := strings.Cut(dsn, "?")
+		params, err := url.ParseQuery(query)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SQLite DSN parameters")
+		}
+		if !params.Has("_busy_timeout") && !params.Has("_timeout") {
+			params.Set("_busy_timeout", "5000")
+		}
+		dsn = base + "?" + params.Encode()
 	}
 	db, err := stdsql.Open(driver, dsn)
 	if err != nil {
 		return nil, err
 	}
-	if dialect == DialectSQLite {
+	if cleanOpts.Dialect == DialectSQLite {
 		// modernc sqlite serializes writes; a single connection avoids
 		// "database is locked" errors under concurrent access.
 		db.SetMaxOpenConns(1)
 	}
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -191,16 +211,10 @@ func (s *Store) table(base string) string {
 }
 
 func (s *Store) ph(idx int) string {
-	switch s.opts.Dialect {
-	case DialectPostgres:
+	if s.opts.Dialect == DialectPostgres {
 		return fmt.Sprintf("$%d", idx)
-	case DialectSQLServer:
-		return fmt.Sprintf("@p%d", idx)
-	case DialectOracle:
-		return fmt.Sprintf(":%d", idx)
-	default:
-		return "?"
 	}
+	return "?"
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
@@ -209,25 +223,31 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	payloadType := "TEXT"
+	tableOptions := ""
+	if s.opts.Dialect == DialectMySQL {
+		payloadType = "LONGTEXT"
+		tableOptions = " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+	}
 	for _, base := range []string{"templates", "optouts", "webhooks"} {
 		ddl := fmt.Sprintf(
-			`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload TEXT NOT NULL)`,
-			s.table(base),
+			`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), payload %s NOT NULL)%s`,
+			s.table(base), payloadType, tableOptions,
 		)
 		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("migrating %s: %w", base, err)
 		}
 	}
 	messagesDDL := fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), provider_ref VARCHAR(255), recipient VARCHAR(255), normalized_phone VARCHAR(255), channel VARCHAR(32), active_channel VARCHAR(32), category VARCHAR(32), status VARCHAR(32), created_at VARCHAR(64), payload TEXT NOT NULL)`,
-		s.table("messages"),
+		`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, ref_key VARCHAR(255), provider_ref VARCHAR(255), recipient VARCHAR(255), normalized_phone VARCHAR(255), channel VARCHAR(32), active_channel VARCHAR(32), category VARCHAR(32), status VARCHAR(32), created_at VARCHAR(64), scheduled_for VARCHAR(64), payload %s NOT NULL)%s`,
+		s.table("messages"), payloadType, tableOptions,
 	)
 	if _, err := s.db.ExecContext(ctx, messagesDDL); err != nil {
 		return fmt.Errorf("migrating messages: %w", err)
 	}
 	auditDDL := fmt.Sprintf(
-		`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, seq BIGINT NOT NULL, payload TEXT NOT NULL)`,
-		s.table("audit_log"),
+		`CREATE TABLE IF NOT EXISTS %s (id VARCHAR(128) PRIMARY KEY, tenant_id VARCHAR(128) NOT NULL, seq BIGINT NOT NULL, payload %s NOT NULL)%s`,
+		s.table("audit_log"), payloadType, tableOptions,
 	)
 	if _, err := s.db.ExecContext(ctx, auditDDL); err != nil {
 		return fmt.Errorf("migrating audit_log: %w", err)
@@ -238,89 +258,126 @@ func (s *Store) Migrate(ctx context.Context) error {
 		"provider_ref": "VARCHAR(255)", "recipient": "VARCHAR(255)",
 		"normalized_phone": "VARCHAR(255)", "channel": "VARCHAR(32)",
 		"active_channel": "VARCHAR(32)", "category": "VARCHAR(32)",
-		"status": "VARCHAR(32)", "created_at": "VARCHAR(64)",
+		"status": "VARCHAR(32)", "created_at": "VARCHAR(64)", "scheduled_for": "VARCHAR(64)",
 	} {
 		if err := s.addColumnIfMissing(ctx, "messages", col, typ); err != nil {
 			return fmt.Errorf("adding messages.%s: %w", col, err)
 		}
 	}
-	for _, idx := range []struct{ base, name, cols string }{
-		{"messages", "messages_ref_idx", "tenant_id, ref_key"},
-		{"messages", "messages_provider_ref_idx", "provider_ref"},
-		{"messages", "messages_list_idx", "tenant_id, created_at"},
-		{"messages", "messages_status_idx", "tenant_id, status, created_at"},
-		{"messages", "messages_recipient_idx", "recipient"},
-		{"optouts", "optouts_lookup_idx", "tenant_id, ref_key"},
-		{"audit_log", "audit_seq_idx", "tenant_id, seq"},
+	if err := s.addColumnIfMissing(ctx, "optouts", "recipient_key", "VARCHAR(255)"); err != nil {
+		return fmt.Errorf("adding optouts.recipient_key: %w", err)
+	}
+	for _, idx := range []struct {
+		base, name, cols string
+		unique           bool
+	}{
+		{"messages", "messages_ref_idx", "tenant_id, ref_key", false},
+		{"messages", "messages_provider_ref_idx", "provider_ref, tenant_id", false},
+		{"messages", "messages_list_idx", "tenant_id, created_at", false},
+		{"messages", "messages_status_idx", "tenant_id, status, created_at", false},
+		{"messages", "messages_due_idx", "status, scheduled_for", false},
+		{"messages", "messages_recipient_idx", "recipient", false},
+		{"optouts", "optouts_recipient_idx", "tenant_id, recipient_key", false},
+		{"audit_log", "audit_seq_unique", "tenant_id, seq", true},
 	} {
 		name := s.opts.TablePrefix + idx.name
-		if err := s.createIndexIfMissing(ctx, name, s.table(idx.base), idx.cols); err != nil {
+		if err := s.createIndexIfMissing(ctx, name, s.table(idx.base), idx.cols, idx.unique); err != nil {
 			return fmt.Errorf("creating index %s: %w", name, err)
 		}
 	}
-	return s.backfillMessages(ctx)
+	if s.opts.Dialect == DialectMySQL {
+		for _, base := range []string{"templates", "optouts", "webhooks", "messages", "audit_log"} {
+			var typ string
+			err := s.db.QueryRowContext(ctx, `SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'payload'`, s.table(base)).Scan(&typ)
+			if err != nil {
+				return err
+			}
+			if typ != "longtext" {
+				if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table(base)+" MODIFY payload LONGTEXT NOT NULL"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := s.backfill(ctx, "messages", "scheduled_for", s.backfillMessage); err != nil {
+		return err
+	}
+	return s.backfill(ctx, "optouts", "recipient_key", s.backfillOptOut)
 }
 
-// alreadyExists reports whether err is a benign "already present" DDL error.
-func alreadyExists(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "already exists") ||
-		strings.Contains(msg, "already used") || strings.Contains(msg, "exists in schema")
+func isMySQLError(err error, code uint16) bool {
+	var target *mysql.MySQLError
+	return errors.As(err, &target) && target.Number == code
+}
+
+func isUniqueViolation(err error) bool {
+	var pg *pq.Error
+	var lite *sqlite.Error
+	const sqliteConstraintUnique = 2067
+	return isMySQLError(err, 1062) || (errors.As(err, &pg) && pg.Code == "23505") ||
+		(errors.As(err, &lite) && lite.Code() == sqliteConstraintUnique)
 }
 
 func (s *Store) addColumnIfMissing(ctx context.Context, base, col, typ string) error {
 	q := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", s.table(base), col, typ)
+	if s.opts.Dialect == DialectPostgres {
+		q = fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s", s.table(base), col, typ)
+	}
 	_, err := s.db.ExecContext(ctx, q)
-	if err != nil && alreadyExists(err) {
+	if isMySQLError(err, 1060) || (err != nil && s.opts.Dialect == DialectSQLite && strings.Contains(err.Error(), "duplicate column name: ")) {
 		return nil
 	}
 	return err
 }
 
-func (s *Store) createIndexIfMissing(ctx context.Context, name, table, cols string) error {
-	q := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", name, table, cols)
+func (s *Store) createIndexIfMissing(ctx context.Context, name, table, cols string, unique bool) error {
+	kind := "INDEX"
+	if unique {
+		kind = "UNIQUE INDEX"
+	}
+	if s.opts.Dialect != DialectMySQL {
+		kind += " IF NOT EXISTS"
+	}
+	q := fmt.Sprintf("CREATE %s %s ON %s (%s)", kind, name, table, cols)
 	_, err := s.db.ExecContext(ctx, q)
-	if err != nil && alreadyExists(err) {
+	if isMySQLError(err, 1061) {
 		return nil
 	}
 	return err
 }
 
-// backfillMessages populates new columns from JSON payloads of legacy rows.
-func (s *Store) backfillMessages(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(
-		`SELECT id, payload FROM %s WHERE created_at IS NULL OR status IS NULL`, s.table("messages")))
-	if err != nil {
-		return err
-	}
+// backfill batches legacy rows so even a single-connection store can update
+// them without loading the full table into memory.
+func (s *Store) backfill(ctx context.Context, table, marker string, update func(context.Context, string, string) error) error {
 	type legacy struct{ id, payload string }
-	var pending []legacy
-	for rows.Next() {
-		var l legacy
-		if err := rows.Scan(&l.id, &l.payload); err != nil {
-			_ = rows.Close()
+	cursor := ""
+	for {
+		rows, err := s.db.QueryContext(ctx, fmt.Sprintf(
+			`SELECT id, payload FROM %s WHERE %s IS NULL AND id > %s ORDER BY id LIMIT 128`, s.table(table), marker, s.ph(1)), cursor)
+		if err != nil {
 			return err
 		}
-		pending = append(pending, l)
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, l := range pending {
-		var m store.Message
-		if err := json.Unmarshal([]byte(l.payload), &m); err != nil {
-			continue
+		var pending []legacy
+		for rows.Next() {
+			var l legacy
+			if err := rows.Scan(&l.id, &l.payload); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			pending = append(pending, l)
 		}
-		if err := s.updateMessageColumns(ctx, l.id, &m); err != nil {
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil || len(pending) == 0 {
 			return err
 		}
+		for _, l := range pending {
+			if err := update(ctx, l.id, l.payload); err != nil {
+				return fmt.Errorf("backfilling %s row %s: %w", table, l.id, err)
+			}
+			cursor = l.id
+		}
 	}
-	return nil
 }
 
 func messageRef(m *store.Message) string {
@@ -339,82 +396,92 @@ func messageArgs(m *store.Message) []any {
 	return []any{
 		m.IdempotencyKey, messageRef(m), m.Recipient, m.NormalizedPhone,
 		string(m.Channel), string(m.ActiveChannel), string(m.Category),
-		string(m.Status), m.CreatedAt.UTC().Format(time.RFC3339Nano),
+		string(m.Status), formatTime(m.CreatedAt), formatScheduledTime(m.ScheduledFor),
 	}
 }
 
-const messageColList = "ref_key, provider_ref, recipient, normalized_phone, channel, active_channel, category, status, created_at"
+const messageColList = "ref_key, provider_ref, recipient, normalized_phone, channel, active_channel, category, status, created_at, scheduled_for"
 
-func (s *Store) updateMessageColumns(ctx context.Context, id string, m *store.Message) error {
-	args := messageArgs(m)
+func formatTime(t time.Time) string {
+	// Fixed-width fractional seconds keep text comparisons chronological.
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func formatScheduledTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return formatTime(*t)
+}
+
+func (s *Store) backfillMessage(ctx context.Context, id, payload string) error {
+	var m store.Message
+	if err := json.Unmarshal([]byte(payload), &m); err != nil {
+		return err
+	}
+	args := messageArgs(&m)
 	args = append(args, id)
-	upd := fmt.Sprintf(`UPDATE %s SET ref_key=%s, provider_ref=%s, recipient=%s, normalized_phone=%s, channel=%s, active_channel=%s, category=%s, status=%s, created_at=%s WHERE id=%s`,
-		s.table("messages"), s.ph(1), s.ph(2), s.ph(3), s.ph(4), s.ph(5), s.ph(6), s.ph(7), s.ph(8), s.ph(9), s.ph(10))
+	upd := fmt.Sprintf(`UPDATE %s SET %s WHERE id=%s AND scheduled_for IS NULL`,
+		s.table("messages"), s.assignments(strings.Split(messageColList, ", ")), s.ph(len(args)))
 	_, err := s.db.ExecContext(ctx, upd, args...)
 	return err
 }
 
-// upsertValues performs a single-statement upsert on PostgreSQL/SQLite/MySQL
-// and a SELECT-then-UPDATE/INSERT fallback on other dialects.
+func (s *Store) backfillOptOut(ctx context.Context, id, payload string) error {
+	var optout store.OptOutRecord
+	if err := json.Unmarshal([]byte(payload), &optout); err != nil {
+		return err
+	}
+	q := fmt.Sprintf(`UPDATE %s SET recipient_key=%s WHERE id=%s AND recipient_key IS NULL`,
+		s.table("optouts"), s.ph(1), s.ph(2))
+	_, err := s.db.ExecContext(ctx, q, phone.RecipientForms(optout.Recipient)[0], id)
+	return err
+}
+
+func (s *Store) assignments(columns []string) string {
+	assignments := make([]string, 0, len(columns))
+	for i, col := range columns {
+		assignments = append(assignments, col+"="+s.ph(i+1))
+	}
+	return strings.Join(assignments, ",")
+}
+
 func (s *Store) upsertValues(ctx context.Context, base string, cols []string, vals []any) error {
 	tbl := s.table(base)
+	q := s.insertStatement(tbl, cols)
+	assign := make([]string, 0, len(cols)-1)
+	if s.opts.Dialect == DialectMySQL {
+		for _, c := range cols[1:] {
+			assign = append(assign, c+"=VALUES("+c+")")
+		}
+		q += " ON DUPLICATE KEY UPDATE "
+	} else {
+		for _, c := range cols[1:] {
+			assign = append(assign, c+"=excluded."+c)
+		}
+		q += " ON CONFLICT (id) DO UPDATE SET "
+	}
+	_, err := s.db.ExecContext(ctx, q+strings.Join(assign, ","), vals...)
+	return err
+}
+
+func (s *Store) insertStatement(table string, cols []string) string {
 	ph := make([]string, len(cols))
 	for i := range cols {
 		ph[i] = s.ph(i + 1)
 	}
-	switch s.opts.Dialect {
-	case DialectPostgres, DialectSQLite:
-		assign := make([]string, 0, len(cols)-1)
-		for _, c := range cols[1:] {
-			assign = append(assign, c+"=excluded."+c)
-		}
-		q := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (id) DO UPDATE SET %s`,
-			tbl, strings.Join(cols, ","), strings.Join(ph, ","), strings.Join(assign, ","))
-		_, err := s.db.ExecContext(ctx, q, vals...)
-		return err
-	case DialectMySQL:
-		assign := make([]string, 0, len(cols)-1)
-		for _, c := range cols[1:] {
-			assign = append(assign, c+"=VALUES("+c+")")
-		}
-		q := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON DUPLICATE KEY UPDATE %s`,
-			tbl, strings.Join(cols, ","), strings.Join(ph, ","), strings.Join(assign, ","))
-		_, err := s.db.ExecContext(ctx, q, vals...)
-		return err
-	default:
-		var one int
-		err := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT 1 FROM %s WHERE id=%s`, tbl, s.ph(1)), vals[0]).Scan(&one)
-		if err == nil {
-			assign := make([]string, 0, len(cols)-1)
-			args := make([]any, 0, len(vals))
-			for i, c := range cols[1:] {
-				assign = append(assign, c+"="+s.ph(i+1))
-				args = append(args, vals[i+1])
-			}
-			args = append(args, vals[0])
-			q := fmt.Sprintf(`UPDATE %s SET %s WHERE id=%s`, tbl, strings.Join(assign, ","), s.ph(len(args)))
-			_, err = s.db.ExecContext(ctx, q, args...)
-			return err
-		}
-		if err != stdsql.ErrNoRows {
-			return err
-		}
-		q := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`, tbl, strings.Join(cols, ","), strings.Join(ph, ","))
-		_, err = s.db.ExecContext(ctx, q, vals...)
-		return err
-	}
+	return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s)`, table, strings.Join(cols, ","), strings.Join(ph, ","))
 }
 
-func (s *Store) upsertMessage(ctx context.Context, m *store.Message) error {
+var messageColumns = strings.Split("id, tenant_id, "+messageColList+", payload", ", ")
+
+func messageValues(m *store.Message) ([]any, error) {
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	vals := append([]any{m.TenantID + "::" + m.ID, m.TenantID}, messageArgs(m)...)
-	vals = append(vals, string(raw))
-	cols := append([]string{"id", "tenant_id"}, strings.Split(messageColList, ", ")...)
-	cols = append(cols, "payload")
-	return s.upsertValues(ctx, "messages", cols, vals)
+	return append(vals, string(raw)), nil
 }
 
 // DiscoverTables lists tables visible in the connected database.
@@ -475,7 +542,55 @@ func (s *Store) loadPayloads(ctx context.Context, base string, where string, arg
 }
 
 func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
-	return s.upsertMessage(ctx, m)
+	vals, err := messageValues(m)
+	if err != nil {
+		return err
+	}
+	return s.upsertValues(ctx, "messages", messageColumns, vals)
+}
+
+// InsertMessage persists a delivery reservation without replacing an existing row.
+func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, error) {
+	vals, err := messageValues(m)
+	if err != nil {
+		return false, err
+	}
+	q := s.insertStatement(s.table("messages"), messageColumns)
+	if s.opts.Dialect != DialectMySQL {
+		q += " ON CONFLICT (id) DO NOTHING"
+	}
+	result, err := s.db.ExecContext(ctx, q, vals...)
+	if isMySQLError(err, 1062) {
+		return false, nil
+	}
+	return rowChanged(result, err)
+}
+
+// UpdateMessageIfCurrent applies a state transition while the original status
+// and schedule still match.
+func (s *Store) UpdateMessageIfCurrent(ctx context.Context, before, after *store.Message) (bool, error) {
+	if before.ID != after.ID || before.TenantID != after.TenantID {
+		return false, fmt.Errorf("message identity changed during update")
+	}
+	vals, err := messageValues(after)
+	if err != nil {
+		return false, err
+	}
+	columns := messageColumns[2:]
+	args := append(vals[2:], vals[0], vals[1], string(before.Status), formatScheduledTime(before.ScheduledFor))
+	first := len(columns) + 1
+	q := fmt.Sprintf(`UPDATE %s SET %s WHERE id=%s AND tenant_id=%s AND status=%s AND scheduled_for=%s`,
+		s.table("messages"), s.assignments(columns), s.ph(first), s.ph(first+1), s.ph(first+2), s.ph(first+3))
+	result, err := s.db.ExecContext(ctx, q, args...)
+	return rowChanged(result, err)
+}
+
+func rowChanged(result stdsql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) GetMessage(ctx context.Context, tenantID, id string) (*store.Message, error) {
@@ -491,6 +606,9 @@ func (s *Store) GetMessage(ctx context.Context, tenantID, id string) (*store.Mes
 	if err := json.Unmarshal([]byte(p), &m); err != nil {
 		return nil, fmt.Errorf("decoding message %s: %w", id, err)
 	}
+	if m.TenantID != tenantID || m.ID != id {
+		return nil, store.ErrNotFound
+	}
 	return &m, nil
 }
 
@@ -498,17 +616,49 @@ func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key st
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
-	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s AND ref_key=%s`, s.table("messages"), s.ph(1), s.ph(2)), tenantID, key)
-	var p string
-	if err := row.Scan(&p); err != nil {
-		if err == stdsql.ErrNoRows {
-			return nil, store.ErrNotFound
+	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s AND ref_key=%s ORDER BY created_at, id`, s.table("messages"), s.ph(1), s.ph(2))
+	return s.findMessage(ctx, q, []any{tenantID, key}, func(m *store.Message) bool {
+		return m.TenantID == tenantID && m.IdempotencyKey == key
+	})
+}
+
+// GetProviderMessage locates a successful dispatch without scanning unrelated messages.
+func (s *Store) GetProviderMessage(ctx context.Context, tenantID, provider, providerMsgID string) (*store.Message, error) {
+	q := fmt.Sprintf(`SELECT payload FROM %s WHERE provider_ref=%s AND tenant_id=%s`, s.table("messages"), s.ph(1), s.ph(2))
+	return s.findMessage(ctx, q, []any{providerMsgID, tenantID}, func(m *store.Message) bool {
+		return m.TenantID == tenantID && m.Provider == provider && m.ProviderMessageID == providerMsgID
+	})
+}
+
+func (s *Store) findMessage(ctx context.Context, query string, args []any, match func(*store.Message) bool) (*store.Message, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
 		}
+		if match(m) {
+			return m, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, store.ErrNotFound
+}
+
+func scanMessage(rows *stdsql.Rows) (*store.Message, error) {
+	var p string
+	if err := rows.Scan(&p); err != nil {
 		return nil, err
 	}
 	var m store.Message
 	if err := json.Unmarshal([]byte(p), &m); err != nil {
-		return nil, fmt.Errorf("decoding message for idempotency key %s: %w", key, err)
+		return nil, fmt.Errorf("decoding stored message: %w", err)
 	}
 	return &m, nil
 }
@@ -526,26 +676,21 @@ func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string
 			return nil, fmt.Errorf("decoding message for provider id %s: %w", providerMsgID, err)
 		}
 		return &m, nil
-	}
-	// Slow path: legacy rows and fallback-attempt IDs stored only in the payload.
-	payloads, err := s.loadPayloads(ctx, "messages", "")
-	if err != nil {
+	} else if !errors.Is(err, stdsql.ErrNoRows) {
 		return nil, err
 	}
-	for _, b := range payloads {
-		var m store.Message
-		if json.Unmarshal(b, &m) == nil {
-			if m.ProviderMessageID == providerMsgID {
-				return &m, nil
-			}
-			for _, a := range m.Attempts {
-				if a.ProviderMessageID == providerMsgID {
-					return &m, nil
-				}
+	// Slow path: legacy rows and fallback-attempt IDs stored only in the payload.
+	return s.findMessage(ctx, "SELECT payload FROM "+s.table("messages"), nil, func(m *store.Message) bool {
+		if m.ProviderMessageID == providerMsgID {
+			return true
+		}
+		for _, a := range m.Attempts {
+			if a.ProviderMessageID == providerMsgID {
+				return true
 			}
 		}
-	}
-	return nil, store.ErrNotFound
+		return false
+	})
 }
 
 func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Message, error) {
@@ -577,29 +722,43 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 		add("category=%s", string(f.Category))
 	}
 	if f.Since != nil {
-		add("created_at>=%s", f.Since.UTC().Format(time.RFC3339Nano))
+		add("created_at>=%s", formatTime(*f.Since))
 	}
-	var where string
+	if f.DueBefore != nil {
+		add("scheduled_for<>'' AND scheduled_for<=%s", formatTime(*f.DueBefore))
+	}
+	if f.ExcludeID != "" && f.TenantID != "" {
+		add("id<>%s", f.TenantID+"::"+f.ExcludeID)
+	}
+	q := "SELECT payload FROM " + s.table("messages")
 	if len(clauses) > 0 {
-		where = strings.Join(clauses, " AND ")
+		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
-	payloads, err := s.loadPayloads(ctx, "messages", where, args...)
+	q += " ORDER BY created_at, id"
+	if f.Limit > 0 {
+		q += " LIMIT " + s.ph(len(args)+1)
+		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET " + s.ph(len(args)+1)
+			args = append(args, f.Offset)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*store.Message, 0, len(payloads))
-	for _, b := range payloads {
-		var m store.Message
-		if json.Unmarshal(b, &m) != nil {
-			continue
+	defer rows.Close()
+	out := make([]*store.Message, 0)
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, &m)
+		if f.TenantID == "" || m.TenantID == f.TenantID {
+			out = append(out, m)
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
@@ -619,6 +778,9 @@ func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.
 	if err := json.Unmarshal([]byte(p), &t); err != nil {
 		return nil, fmt.Errorf("decoding template %s: %w", code, err)
 	}
+	if t.TenantID != tenantID || t.Code != code {
+		return nil, store.ErrNotFound
+	}
 	return &t, nil
 }
 
@@ -634,7 +796,7 @@ func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Te
 	out := make([]*store.Template, 0, len(payloads))
 	for _, b := range payloads {
 		var t store.Template
-		if json.Unmarshal(b, &t) == nil {
+		if json.Unmarshal(b, &t) == nil && (tenantID == "" || t.TenantID == tenantID) {
 			out = append(out, &t)
 		}
 	}
@@ -643,7 +805,13 @@ func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Te
 }
 
 func (s *Store) SaveOptOut(ctx context.Context, r *store.OptOutRecord) error {
-	return s.upsertRow(ctx, "optouts", r.TenantID+"::"+r.ID, r.TenantID, r.Recipient, r)
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return s.upsertValues(ctx, "optouts",
+		[]string{"id", "tenant_id", "ref_key", "recipient_key", "payload"},
+		[]any{r.TenantID + "::" + r.ID, r.TenantID, r.Recipient, phone.RecipientForms(r.Recipient)[0], string(raw)})
 }
 
 func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*store.OptOutRecord, error) {
@@ -651,10 +819,17 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 	if err != nil {
 		return nil, err
 	}
+	var specific *store.OptOutRecord
 	for _, r := range list {
-		if r.Active && (r.Channel == "all" || r.Channel == channel) {
+		if r.Active && r.Channel == "all" {
 			return r, nil
 		}
+		if r.Active && r.Channel == channel {
+			specific = r
+		}
+	}
+	if specific != nil {
+		return specific, nil
 	}
 	return nil, store.ErrNotFound
 }
@@ -662,11 +837,12 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*store.OptOutRecord, error) {
 	var clauses []string
 	var args []any
+	canonical := phone.RecipientForms(recipient)[0]
 	if tenantID != "" {
 		clauses, args = append(clauses, "tenant_id="+s.ph(1)), append(args, tenantID)
 	}
 	if recipient != "" {
-		clauses, args = append(clauses, "ref_key="+s.ph(len(args)+1)), append(args, recipient)
+		clauses, args = append(clauses, "recipient_key="+s.ph(len(args)+1)), append(args, canonical)
 	}
 	where := strings.Join(clauses, " AND ")
 	payloads, err := s.loadPayloads(ctx, "optouts", where, args...)
@@ -676,7 +852,11 @@ func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]
 	out := make([]*store.OptOutRecord, 0, len(payloads))
 	for _, b := range payloads {
 		var r store.OptOutRecord
-		if json.Unmarshal(b, &r) == nil {
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil, fmt.Errorf("decoding opt-out record: %w", err)
+		}
+		if (tenantID == "" || r.TenantID == tenantID) &&
+			(recipient == "" || phone.RecipientForms(r.Recipient)[0] == canonical) {
 			out = append(out, &r)
 		}
 	}
@@ -695,18 +875,30 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 	ins := fmt.Sprintf(`INSERT INTO %s (id, tenant_id, seq, payload) VALUES (%s, %s, %s, %s)`,
 		s.table("audit_log"), s.ph(1), s.ph(2), s.ph(3), s.ph(4))
 	_, err = s.db.ExecContext(ctx, ins, entry.TenantID+"::"+entry.ID, entry.TenantID, entry.Sequence, string(raw))
+	if isUniqueViolation(err) {
+		return store.ErrAuditConflict
+	}
 	return err
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
 	tbl := s.table("audit_log")
-	var rows *stdsql.Rows
-	var err error
+	q := "SELECT payload FROM " + tbl
+	var args []any
 	if f.TenantID != "" {
-		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq ASC`, tbl, s.ph(1)), f.TenantID)
-	} else {
-		rows, err = s.db.QueryContext(ctx, fmt.Sprintf(`SELECT payload FROM %s ORDER BY seq ASC`, tbl))
+		q += " WHERE tenant_id=" + s.ph(1)
+		args = append(args, f.TenantID)
 	}
+	q += " ORDER BY seq, id"
+	if f.Limit > 0 {
+		q += " LIMIT " + s.ph(len(args)+1)
+		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET " + s.ph(len(args)+1)
+			args = append(args, f.Offset)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +910,10 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 			return nil, err
 		}
 		var a store.AuditEntry
-		if json.Unmarshal([]byte(p), &a) == nil {
+		if err := json.Unmarshal([]byte(p), &a); err != nil {
+			return nil, fmt.Errorf("decoding audit entry: %w", err)
+		}
+		if f.TenantID == "" || a.TenantID == f.TenantID {
 			out = append(out, &a)
 		}
 	}
@@ -739,6 +934,9 @@ func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEnt
 	var a store.AuditEntry
 	if err := json.Unmarshal([]byte(p), &a); err != nil {
 		return nil, fmt.Errorf("decoding audit entry: %w", err)
+	}
+	if a.TenantID != tenantID {
+		return nil, nil
 	}
 	return &a, nil
 }

@@ -6,10 +6,12 @@ package nosql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
-	"strings"
+	"strconv"
 	"sync"
 
+	"github.com/kenya-notify/kenya-notify/phone"
 	"github.com/kenya-notify/kenya-notify/store"
 )
 
@@ -31,6 +33,7 @@ const (
 	colMsgIndex    = "message_index"     // tenant | "__all__" -> []message key
 	colIDemIndex   = "idempotency_index" // tenant::key -> message key
 	colProviderIdx = "provider_index"    // provider message ID -> message key
+	colProviderKey = "provider_scope"    // tenant + provider + receipt ID -> message key
 	colOptoutIdx   = "optout_index"      // tenant::recipient -> []optout key
 	colOptoutTnt   = "optout_tenants"    // tenant -> []tenant::recipient
 	colAuditHead   = "audit_head"        // tenant -> latest audit entry
@@ -84,20 +87,14 @@ func (s *Store) indexAppend(ctx context.Context, col, key, item string) error {
 	return s.col.Put(ctx, col, key, b)
 }
 
-func (s *Store) getMessageKey(ctx context.Context, col, key string) (tenant, id string, ok bool) {
+func (s *Store) getMessageKey(ctx context.Context, col, key string) (string, error) {
 	b, err := s.col.Get(ctx, col, key)
 	if err != nil {
-		return "", "", false
+		return "", err
 	}
 	var msgKey string
-	if json.Unmarshal(b, &msgKey) != nil {
-		return "", "", false
-	}
-	i := strings.Index(msgKey, "::")
-	if i <= 0 {
-		return "", "", false
-	}
-	return msgKey[:i], msgKey[i+2:], true
+	err = json.Unmarshal(b, &msgKey)
+	return msgKey, err
 }
 
 func providerRefs(m *store.Message) []string {
@@ -116,7 +113,48 @@ func providerRefs(m *store.Message) []string {
 func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(m)
+	return s.saveMessage(ctx, m)
+}
+
+// InsertMessage reserves a message ID within this Store instance.
+func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.loadMessage(ctx, m.TenantID, m.ID)
+	switch {
+	case err == nil:
+		return false, nil
+	case !errors.Is(err, store.ErrNotFound):
+		return false, err
+	}
+	err = s.saveMessage(ctx, m)
+	return err == nil, err
+}
+
+// UpdateMessageIfCurrent changes a message when its status and schedule still match.
+func (s *Store) UpdateMessageIfCurrent(ctx context.Context, before, after *store.Message) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if before.ID != after.ID || before.TenantID != after.TenantID {
+		return false, errors.New("message identity changed during update")
+	}
+	m, err := s.loadMessage(ctx, before.TenantID, before.ID)
+	if err != nil {
+		return false, err
+	}
+	if m.Status != before.Status || (m.ScheduledFor == nil) != (before.ScheduledFor == nil) ||
+		(m.ScheduledFor != nil && !m.ScheduledFor.Equal(*before.ScheduledFor)) {
+		return false, nil
+	}
+	err = s.saveMessage(ctx, after)
+	return err == nil, err
+}
+
+func (s *Store) saveMessage(ctx context.Context, m *store.Message) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
 	key := m.TenantID + "::" + m.ID
 	if err := s.col.Put(ctx, colMessages, key, b); err != nil {
 		return err
@@ -138,11 +176,31 @@ func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
 			return err
 		}
 	}
+	if m.ProviderMessageID != "" {
+		if err := s.col.Put(ctx, colProviderKey, providerKey(m.TenantID, m.Provider, m.ProviderMessageID), refKey); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
+func providerKey(tenantID, provider, id string) string {
+	return strconv.Itoa(len(tenantID)) + ":" + tenantID + strconv.Itoa(len(provider)) + ":" + provider + id
+}
+
 func (s *Store) loadMessage(ctx context.Context, tenantID, id string) (*store.Message, error) {
-	b, err := s.col.Get(ctx, colMessages, tenantID+"::"+id)
+	m, err := s.loadMessageKey(ctx, tenantID+"::"+id)
+	if err != nil {
+		return nil, err
+	}
+	if m.TenantID != tenantID || m.ID != id {
+		return nil, store.ErrNotFound
+	}
+	return m, nil
+}
+
+func (s *Store) loadMessageKey(ctx context.Context, key string) (*store.Message, error) {
+	b, err := s.col.Get(ctx, colMessages, key)
 	if err != nil {
 		return nil, err
 	}
@@ -180,42 +238,66 @@ func (s *Store) scanMessages(ctx context.Context, match func(*store.Message) boo
 }
 
 func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.Message, error) {
+	if key == "" {
+		return nil, store.ErrNotFound
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if tenantID != "" && key != "" {
-		if t, id, ok := s.getMessageKey(ctx, colIDemIndex, tenantID+"::"+key); ok {
-			if m, err := s.loadMessage(ctx, t, id); err == nil && m.IdempotencyKey == key {
-				return m, nil
-			}
-		}
+	match := func(m *store.Message) bool { return m.TenantID == tenantID && m.IdempotencyKey == key }
+	m, err := s.findIndexedMessage(ctx, colIDemIndex, tenantID+"::"+key, match)
+	if !errors.Is(err, store.ErrNotFound) {
+		return m, err
 	}
-	return s.scanMessages(ctx, func(m *store.Message) bool {
-		return m.TenantID == tenantID && m.IdempotencyKey == key
-	})
+	return s.scanMessages(ctx, match)
 }
 
 func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string) (*store.Message, error) {
+	if providerMsgID == "" {
+		return nil, store.ErrNotFound
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if providerMsgID != "" {
-		if t, id, ok := s.getMessageKey(ctx, colProviderIdx, providerMsgID); ok {
-			if m, err := s.loadMessage(ctx, t, id); err == nil {
-				for _, p := range providerRefs(m) {
-					if p == providerMsgID {
-						return m, nil
-					}
-				}
-			}
-		}
-	}
-	return s.scanMessages(ctx, func(m *store.Message) bool {
+	match := func(m *store.Message) bool {
 		for _, p := range providerRefs(m) {
 			if p == providerMsgID {
 				return true
 			}
 		}
 		return false
-	})
+	}
+	m, err := s.findIndexedMessage(ctx, colProviderIdx, providerMsgID, match)
+	if !errors.Is(err, store.ErrNotFound) {
+		return m, err
+	}
+	return s.scanMessages(ctx, match)
+}
+
+func (s *Store) GetProviderMessage(ctx context.Context, tenantID, provider, providerMsgID string) (*store.Message, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	match := func(m *store.Message) bool {
+		return m.TenantID == tenantID && m.Provider == provider && m.ProviderMessageID == providerMsgID
+	}
+	m, err := s.findIndexedMessage(ctx, colProviderKey, providerKey(tenantID, provider, providerMsgID), match)
+	if !errors.Is(err, store.ErrNotFound) {
+		return m, err
+	}
+	return s.findIndexedMessage(ctx, colProviderIdx, providerMsgID, match)
+}
+
+func (s *Store) findIndexedMessage(ctx context.Context, index, key string, match func(*store.Message) bool) (*store.Message, error) {
+	msgKey, err := s.getMessageKey(ctx, index, key)
+	if err != nil {
+		return nil, err
+	}
+	m, err := s.loadMessageKey(ctx, msgKey)
+	if err != nil {
+		return nil, err
+	}
+	if !match(m) {
+		return nil, store.ErrNotFound
+	}
+	return m, nil
 }
 
 func (s *Store) messageKeys(ctx context.Context, tenantID string) ([]string, error) {
@@ -252,17 +334,9 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 	}
 	out := make([]*store.Message, 0, len(keys))
 	for _, k := range keys {
-		i := strings.Index(k, "::")
-		if i <= 0 {
-			continue
-		}
-		b, err := s.col.Get(ctx, colMessages, k)
+		m, err := s.loadMessageKey(ctx, k)
 		if err != nil {
-			continue
-		}
-		var m store.Message
-		if json.Unmarshal(b, &m) != nil {
-			continue
+			return nil, err
 		}
 		if f.TenantID != "" && m.TenantID != f.TenantID {
 			continue
@@ -282,11 +356,23 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 		if f.Since != nil && m.CreatedAt.Before(*f.Since) {
 			continue
 		}
-		out = append(out, &m)
+		if f.DueBefore != nil && (m.ScheduledFor == nil || m.ScheduledFor.After(*f.DueBefore)) {
+			continue
+		}
+		if f.TenantID != "" && f.ExcludeID != "" && m.ID == f.ExcludeID {
+			continue
+		}
+		out = append(out, m)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	if f.Limit > 0 {
+		out = out[min(max(0, f.Offset), len(out)):]
+		out = out[:min(f.Limit, len(out))]
 	}
 	return out, nil
 }
@@ -308,6 +394,9 @@ func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.
 	var t store.Template
 	if err := json.Unmarshal(b, &t); err != nil {
 		return nil, err
+	}
+	if t.TenantID != tenantID || t.Code != code {
+		return nil, store.ErrNotFound
 	}
 	return &t, nil
 }
@@ -355,10 +444,17 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 	if err != nil {
 		return nil, err
 	}
+	var specific *store.OptOutRecord
 	for _, r := range list {
-		if r.Active && (r.Channel == "all" || r.Channel == channel) {
+		if r.Active && r.Channel == "all" {
 			return r, nil
 		}
+		if r.Active && r.Channel == channel {
+			specific = r
+		}
+	}
+	if specific != nil {
+		return specific, nil
 	}
 	return nil, store.ErrNotFound
 }
@@ -366,37 +462,49 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*store.OptOutRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var keys []string
+	var keys, recipientKeys []string
+	forms := phone.RecipientForms(recipient)
 	if tenantID != "" && recipient != "" {
-		keys, _ = s.indexList(ctx, colOptoutIdx, tenantID+"::"+recipient)
-	} else if tenantID != "" {
-		recipients, _ := s.indexList(ctx, colOptoutTnt, tenantID)
-		for _, rk := range recipients {
-			part, _ := s.indexList(ctx, colOptoutIdx, rk)
-			keys = append(keys, part...)
+		for _, form := range forms {
+			recipientKeys = append(recipientKeys, tenantID+"::"+form)
 		}
-	}
-	var out []*store.OptOutRecord
-	if len(keys) == 0 {
-		rows, err := s.col.List(ctx, colOptouts)
+	} else if tenantID != "" {
+		var err error
+		recipientKeys, err = s.indexList(ctx, colOptoutTnt, tenantID)
 		if err != nil {
 			return nil, err
 		}
-		for _, b := range rows {
-			var r store.OptOutRecord
-			if json.Unmarshal(b, &r) == nil && (tenantID == "" || r.TenantID == tenantID) && (recipient == "" || r.Recipient == recipient) {
-				out = append(out, &r)
-			}
-		}
-		return out, nil
 	}
-	for _, k := range keys {
-		b, err := s.col.Get(ctx, colOptouts, k)
+	for _, key := range recipientKeys {
+		part, err := s.indexList(ctx, colOptoutIdx, key)
 		if err != nil {
-			continue
+			return nil, err
 		}
+		keys = append(keys, part...)
+	}
+	var rows [][]byte
+	if len(keys) == 0 {
+		var err error
+		rows, err = s.col.List(ctx, colOptouts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		for _, k := range keys {
+			b, err := s.col.Get(ctx, colOptouts, k)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, b)
+		}
+	}
+	var out []*store.OptOutRecord
+	for _, b := range rows {
 		var r store.OptOutRecord
-		if json.Unmarshal(b, &r) == nil {
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil, err
+		}
+		if (tenantID == "" || r.TenantID == tenantID) && (recipient == "" || phone.RecipientForms(r.Recipient)[0] == forms[0]) {
 			out = append(out, &r)
 		}
 	}
@@ -406,24 +514,29 @@ func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]
 func (s *Store) SaveWebhookEvent(ctx context.Context, ev *store.WebhookEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(ev)
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
 	return s.col.Put(ctx, colWebhooks, ev.TenantID+"::"+ev.ID, b)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(entry)
-	if err := s.col.Put(ctx, colAudit, entry.TenantID+"::"+entry.ID, b); err != nil {
+	head, err := s.lastAudit(ctx, entry.TenantID)
+	if err != nil {
 		return err
 	}
-	// O(1) head pointer for the hash chain (no full-log scan per append).
-	// Never move the pointer backwards if another writer appended a later entry.
-	if headBytes, err := s.col.Get(ctx, colAuditHead, entry.TenantID); err == nil {
-		var head store.AuditEntry
-		if json.Unmarshal(headBytes, &head) == nil && head.Sequence >= entry.Sequence {
-			return nil
-		}
+	if head != nil && entry.Sequence <= head.Sequence {
+		return store.ErrAuditConflict
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	if err := s.col.Put(ctx, colAudit, entry.TenantID+"::"+entry.ID, b); err != nil {
+		return err
 	}
 	return s.col.Put(ctx, colAuditHead, entry.TenantID, b)
 }
@@ -443,23 +556,36 @@ func (s *Store) listAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 	out := make([]*store.AuditEntry, 0, len(rows))
 	for _, b := range rows {
 		var a store.AuditEntry
-		if json.Unmarshal(b, &a) == nil && (f.TenantID == "" || a.TenantID == f.TenantID) {
+		if err := json.Unmarshal(b, &a); err != nil {
+			return nil, err
+		}
+		if f.TenantID == "" || a.TenantID == f.TenantID {
 			out = append(out, &a)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
+	if f.Limit > 0 {
+		out = out[min(max(0, f.Offset), len(out)):]
+		out = out[:min(f.Limit, len(out))]
+	}
 	return out, nil
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.lastAudit(ctx, tenantID)
+}
+
+func (s *Store) lastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
 	b, err := s.col.Get(ctx, colAuditHead, tenantID)
 	if err == nil {
 		var a store.AuditEntry
 		if json.Unmarshal(b, &a) == nil {
 			return &a, nil
 		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
 	}
 	// Legacy fallback.
 	list, err := s.listAudit(ctx, store.Filter{TenantID: tenantID})

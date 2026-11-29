@@ -39,14 +39,12 @@ any message outside the 24-hour reply window. Inside 24 hours you can send plain
 text.
 
 Set the webhook in Meta Business Suite to your server's
-`/v1/webhooks/whatsapp` endpoint and set the app secret in `QuickConfig` so
-signatures can be checked.
+`/v1/webhooks/whatsapp` endpoint. Set `AppSecret` and `VerifyToken` in
+`WhatsAppSetup` or pass `WithWebhookSecrets` to `QuickStart`.
 
-If you only have the access token, the library can find the phone number ID:
-
-```go
-id, err := kenyanotify.ResolveWhatsAppPhoneNumberID(ctx, token, "")
-```
+Use the phone-number ID for your sending account from Meta's dashboard.
+The default Graph API version is v26.0. Verify the version used by any
+account-specific base URL. [Meta Graph API version schedule](https://developers.facebook.com/docs/graph-api/changelog/versions/)
 
 ## 3. SMS providers
 
@@ -72,7 +70,11 @@ library handles the rest.
 > Some gateways do not publish a fixed send URL. For HostPinnacle, Hostraha,
 > Celcom, TalkSasa, Bulkit and Xcobean, a default template URL is supplied. If
 > your account uses a different URL, add `"endpoint": "https://..."` to the
-> credentials map.
+> credentials map. Confirm the vendor contract with a staging send and receipt.
+
+Use HTTPS for provider endpoints. Loopback HTTP is supported for local tests.
+Provider clients reject redirects so credentials and message data stay at the
+configured destination.
 
 ## 4. Email providers
 
@@ -86,7 +88,7 @@ library handles the rest.
 | `mspace_email` | `api_key`, `from` | Kenyan bulk email. |
 | `celcom_email` | `api_key`, `from` | Kenyan transactional email. |
 | `xcobean_email`, `tekhook`, `bulkit_email`, `talksasa_email`, `robilworld` | `api_key`, `from` | Other regional providers. |
-| `smtp` | `smtp_addr`, `from`, optionally `smtp_username` / `smtp_password` | Any SMTP relay. |
+| `smtp` | `smtp_addr`, `from`, optionally `smtp_username` / `smtp_password` | SMTP relay that supports verified STARTTLS, typically on port 587. |
 | `email_http` | `endpoint`, `from`, optionally `api_key` | A simple JSON email relay. |
 
 `from` is the address recipients see, e.g. `"Acme <noreply@acme.co.ke>"`.
@@ -118,8 +120,10 @@ msg, err := client.Send(ctx, kenyanotify.SendOptions{
 })
 ```
 
-If WhatsApp fails, the library tries SMS and records both attempts in
-`msg.Attempts`. You can also configure backup providers in setup:
+If WhatsApp fails, the engine checks policy for the SMS recipient before
+trying SMS. The attempts appear on the saved message. A timeout may happen
+after the first provider accepted the message, so configure fallback with
+that possibility in mind. You can configure backup providers in setup.
 
 ```go
 client, err := kenyanotify.NewSetup(kenyanotify.SetupConfig{
@@ -137,15 +141,18 @@ Templates are saved in the store and can be written in English and Swahili.
 Seed the starter set with `kenyanotify.WithTemplates("my-tenant")`, then send:
 
 ```go
-msg, err := client.SendTemplate(ctx, "0712345678", "otp_verify",
-    map[string]any{"code": "123456"})
+msg, err := client.Send(ctx, kenyanotify.SendOptions{
+    Tenant: "my-tenant", To: "0712345678", Template: "otp_verify",
+    Vars: map[string]any{"code": "123456"},
+})
 ```
 
 If a Swahili version is missing, the English one is used automatically.
 
-For WhatsApp specifically, templates must also be approved in Meta Business
-Manager before Meta will deliver them. The library sends the approved name and
-your values as Meta expects:
+Send approved WhatsApp templates using the provider's `SendTemplate` method.
+This lower-level call goes directly to Meta, so the calling application owns
+opt-out checks, message history and retry decisions. The client-level
+`Template` option renders a stored Kenya Notify template as message text.
 
 ```go
 wa, _ := provider.NewWhatsAppCloudValidated(provider.WhatsAppConfig{
@@ -163,8 +170,7 @@ Errors carry a stable code you can branch on:
 
 ```go
 fmt.Println(kenyanotify.ErrorCodeOf(err)) // authentication_failed, rate_limited, ...
-if kenyanotify.IsRetryable(err) { /* try again later */ }
+if kenyanotify.IsRetryable(err) { /* reconcile the provider outcome before resending */ }
 ```
 
-Messages are redacted, so they are safe to write to your logs. See
-[troubleshooting](troubleshooting.md) for fixes.
+Use the code and provider name in application logs. [Troubleshooting](troubleshooting.md)

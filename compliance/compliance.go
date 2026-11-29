@@ -1,5 +1,5 @@
 // Package compliance enforces Kenya Data Protection Act 2019 §37 opt-out rules,
-// Communications Authority (CA) promotional quiet hours (21:00–07:00 EAT),
+// promotional quiet hours (19:00–07:00 EAT),
 // Swahili/English STOP keyword detection, and per-recipient hourly rate limits.
 package compliance
 
@@ -12,12 +12,13 @@ import (
 
 	"github.com/kenya-notify/kenya-notify/audit"
 	"github.com/kenya-notify/kenya-notify/internal/id"
+	"github.com/kenya-notify/kenya-notify/phone"
 	"github.com/kenya-notify/kenya-notify/store"
 )
 
 var (
 	ErrRecipientOptedOut = errors.New("recipient opted out under Kenya DPA §37")
-	ErrQuietHoursBlocked = errors.New("promotional marketing message blocked during Kenya CA quiet hours (21:00-07:00 EAT)")
+	ErrQuietHoursBlocked = errors.New("promotional marketing message blocked during quiet hours (19:00–07:00 EAT)")
 	ErrRateLimitExceeded = errors.New("recipient hourly notification rate limit exceeded")
 )
 
@@ -52,11 +53,13 @@ func IsStopKeyword(text string) (bool, string) {
 	}
 }
 
-// IsQuietHoursEAT reports whether t falls within Kenya CA promotional quiet hours (21:00–07:00 EAT).
+const marketingWindowEnd = 19
+
+// IsQuietHoursEAT reports whether t is outside the 07:00–19:00 EAT marketing window.
 func IsQuietHoursEAT(t time.Time) bool {
 	eat := t.In(EastAfricaTime)
 	h := eat.Hour()
-	return h >= 21 || h < 7
+	return h >= marketingWindowEnd || h < 7
 }
 
 // NextPermissibleWindowEAT returns the next 07:00 EAT timestamp if t is inside quiet hours, or t itself.
@@ -66,7 +69,7 @@ func NextPermissibleWindowEAT(t time.Time) time.Time {
 		return t
 	}
 	year, month, day := eat.Date()
-	if eat.Hour() >= 21 {
+	if eat.Hour() >= marketingWindowEnd {
 		nextDay := eat.Add(24 * time.Hour)
 		year, month, day = nextDay.Date()
 	}
@@ -75,17 +78,21 @@ func NextPermissibleWindowEAT(t time.Time) time.Time {
 
 // RecordOptOut stores an active DPA §37 opt-out record.
 func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, keyword, reason string) (*store.OptOutRecord, error) {
-	if tenantID == "" || strings.TrimSpace(recipient) == "" {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
 		return nil, fmt.Errorf("tenant_id and recipient are required")
 	}
+	channel = strings.ToLower(strings.TrimSpace(channel))
 	if channel == "" {
 		channel = "all"
+	}
+	if channel != "all" && !store.Channel(channel).Valid() {
+		return nil, fmt.Errorf("unknown opt-out channel")
 	}
 	rec := &store.OptOutRecord{
 		ID:        id.New("opt"),
 		TenantID:  tenantID,
-		Recipient: strings.TrimSpace(recipient),
-		Channel:   strings.ToLower(channel),
+		Recipient: phone.RecipientForms(recipient)[0],
+		Channel:   channel,
 		Keyword:   keyword,
 		Reason:    reason,
 		Active:    true,
@@ -106,13 +113,17 @@ func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, 
 
 // RemoveOptOut revokes active opt-out records matching recipient & channel.
 func (g *Guard) RemoveOptOut(ctx context.Context, tenantID, recipient, channel string) error {
-	list, err := g.store.ListOptOuts(ctx, tenantID, recipient)
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
+		return fmt.Errorf("tenant_id and recipient are required")
+	}
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	list, err := g.store.ListOptOuts(ctx, tenantID, phone.RecipientForms(recipient)[0])
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	for _, r := range list {
-		if r.Active && (channel == "" || channel == "all" || r.Channel == channel || r.Channel == "all") {
+		if r.Active && (channel == "" || channel == "all" || r.Channel == channel) {
 			r.Active = false
 			r.RevokedAt = &now
 			if err := g.store.SaveOptOut(ctx, r); err != nil {
@@ -125,6 +136,14 @@ func (g *Guard) RemoveOptOut(ctx context.Context, tenantID, recipient, channel s
 
 // IsOptedOut checks whether recipient has opted out for channel or all.
 func (g *Guard) IsOptedOut(ctx context.Context, tenantID, recipient, channel string) (bool, *store.OptOutRecord, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
+		return false, nil, fmt.Errorf("tenant_id and recipient are required")
+	}
+	recipient = phone.RecipientForms(recipient)[0]
+	channel = strings.ToLower(strings.TrimSpace(channel))
+	if channel == "" {
+		channel = "all"
+	}
 	rec, err := g.store.GetActiveOptOut(ctx, tenantID, recipient, channel)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -138,6 +157,15 @@ func (g *Guard) IsOptedOut(ctx context.Context, tenantID, recipient, channel str
 // CheckSend validates DPA §37 opt-out, CA promotional quiet hours, and rate limits.
 // Returns (deferUntil, nil) when a marketing message falls in quiet hours and deferQuiet is true.
 func (g *Guard) CheckSend(ctx context.Context, tenantID, recipient string, ch store.Channel, cat store.Category, now time.Time, deferQuiet bool) (*time.Time, error) {
+	return g.checkSend(ctx, tenantID, recipient, ch, cat, now, deferQuiet, "")
+}
+
+// CheckDispatch rechecks a persisted message without counting it against its own rate limit.
+func (g *Guard) CheckDispatch(ctx context.Context, m *store.Message, recipient string, ch store.Channel, now time.Time, deferQuiet bool) (*time.Time, error) {
+	return g.checkSend(ctx, m.TenantID, recipient, ch, m.Category, now, deferQuiet, m.ID)
+}
+
+func (g *Guard) checkSend(ctx context.Context, tenantID, recipient string, ch store.Channel, cat store.Category, now time.Time, deferQuiet bool, excludeID string) (*time.Time, error) {
 	if cat == "" {
 		cat = store.CategoryTransactional
 	}
@@ -166,7 +194,10 @@ func (g *Guard) CheckSend(ctx context.Context, tenantID, recipient string, ch st
 
 	if g.rateLimitPerHour > 0 && cat != store.CategoryEmergency {
 		since := now.Add(-1 * time.Hour)
-		recent, err := g.store.ListMessages(ctx, store.Filter{TenantID: tenantID, Recipient: recipient, Since: &since})
+		recent, err := g.store.ListMessages(ctx, store.Filter{
+			TenantID: tenantID, Recipient: recipient, Since: &since, ExcludeID: excludeID,
+			Limit: g.rateLimitPerHour,
+		})
 		// Fail closed: if the store is unavailable we must not silently
 		// bypass the hourly cap.
 		if err != nil {

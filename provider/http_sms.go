@@ -97,7 +97,7 @@ func NewGenericSMS(cfg GenericSMSConfig) (*GenericSMS, error) {
 	if len(p.cfg.FailurePaths) == 0 {
 		p.cfg.FailurePaths = []string{"error", "error_message", "message", "description", "response-description", "responses.0.response-description"}
 	}
-	p.client = &http.Client{Timeout: p.cfg.Timeout}
+	p.client = newHTTPClient(p.cfg.Timeout)
 	return p, nil
 }
 
@@ -108,8 +108,8 @@ func (g *GenericSMS) validate() error {
 	if strings.TrimSpace(g.cfg.Endpoint) == "" {
 		return configError(g.cfg.Name, store.ChannelSMS, "endpoint is required")
 	}
-	if !strings.HasPrefix(g.cfg.Endpoint, "https://") && !strings.HasPrefix(g.cfg.Endpoint, "http://") {
-		return configError(g.cfg.Name, store.ChannelSMS, "endpoint must be an absolute http(s) URL")
+	if !validEndpoint(g.cfg.Endpoint) {
+		return configError(g.cfg.Name, store.ChannelSMS, "endpoint must use HTTPS or loopback HTTP")
 	}
 	m := strings.ToUpper(g.cfg.Method)
 	if m != "" && m != http.MethodPost && m != http.MethodGet {
@@ -210,7 +210,7 @@ func (g *GenericSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchRe
 		contentType = "application/json"
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	httpReq, err := newHTTPRequest(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, transportError(g.cfg.Name, store.ChannelSMS, err)
 	}
@@ -426,13 +426,13 @@ func classifyGatewayCode(reason string) ErrorCode {
 
 // WebhookFieldMap maps a provider's JSON DLR payload onto a DeliveryReport.
 type WebhookFieldMap struct {
-	IDPath          string
-	StatusPath      string
-	RecipientPath   string
-	TextPath        string
-	FailurePath     string
-	StatusSuccess   []string // values meaning delivered
-	StatusFailed    []string // values meaning failed
+	IDPath        string
+	StatusPath    string
+	RecipientPath string
+	TextPath      string
+	FailurePath   string
+	StatusSuccess []string // values meaning delivered
+	StatusFailed  []string // values meaning failed
 }
 
 // ParseJSONWebhook parses an arbitrary JSON DLR/inbound webhook using mapped

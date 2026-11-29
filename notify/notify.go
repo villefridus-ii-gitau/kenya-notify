@@ -6,6 +6,8 @@ package notify
 import (
 	"context"
 	stdsql "database/sql"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kenya-notify/kenya-notify/audit"
@@ -20,9 +22,10 @@ import (
 )
 
 // WebhookSecrets configures authentication for inbound provider webhooks.
-// Any non-empty secret is enforced in constant time; an empty secret disables
-// validation for that specific webhook (use only behind a trusted gateway).
+// An empty secret leaves that webhook disabled. TenantID binds the Meta and
+// Africa's Talking endpoints to one tenant and defaults to "default".
 type WebhookSecrets struct {
+	TenantID             string
 	WhatsAppAppSecret    string
 	WhatsAppVerifyToken  string
 	AfricasTalkingSecret string
@@ -46,6 +49,8 @@ type Config struct {
 	SeedTenantID         string
 	RateLimitPerHour     int
 	Clock                func() time.Time
+	HTTPBearerToken      string // Administrative API credential with access to all tenants
+	TrustHTTPMiddleware  bool   // Host middleware authenticates and authorizes the embedded API
 
 	// WebhookSecrets authenticates inbound webhooks. Configure these when the
 	// HTTP API is exposed to the internet (see api.MountOptions for overrides).
@@ -65,10 +70,15 @@ type NotifyHub struct {
 
 	WebhookSecrets      WebhookSecrets
 	WebhookMaxBodyBytes int64
+	HTTPBearerToken     string
+	TrustHTTPMiddleware bool
 }
 
 // New initializes NotifyHub with shared DB, dedicated DB, SplitStore, or in-memory persistence.
 func New(cfg Config) (*NotifyHub, error) {
+	if cfg.AuditDBDialect != "" && strings.TrimSpace(cfg.AuditDBDSN) == "" {
+		return nil, fmt.Errorf("audit database DSN is required")
+	}
 	st := cfg.Store
 	if st == nil {
 		switch {
@@ -80,7 +90,10 @@ func New(cfg Config) (*NotifyHub, error) {
 				return nil, err
 			}
 			st = s
-		case cfg.DSN != "":
+		case cfg.Dialect != "" || cfg.DSN != "":
+			if strings.TrimSpace(cfg.DSN) == "" {
+				return nil, fmt.Errorf("notification database DSN is required")
+			}
 			s, err := sqlstore.Open(cfg.Dialect, cfg.DSN, sqlstore.Options{
 				TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 			})
@@ -106,8 +119,10 @@ func New(cfg Config) (*NotifyHub, error) {
 		st = &store.SplitStore{Primary: st, Audit: audStore}
 	}
 
+	startup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 	if cfg.AutoMigrate {
-		if err := st.Migrate(context.Background()); err != nil {
+		if err := st.Migrate(startup); err != nil {
 			_ = st.Close()
 			return nil, err
 		}
@@ -136,7 +151,7 @@ func New(cfg Config) (*NotifyHub, error) {
 		if tid == "" {
 			tid = "default"
 		}
-		if err := tpl.SeedDefaults(context.Background(), tid); err != nil {
+		if err := tpl.SeedDefaults(startup, tid); err != nil {
 			_ = st.Close()
 			return nil, err
 		}
@@ -145,6 +160,7 @@ func New(cfg Config) (*NotifyHub, error) {
 	return &NotifyHub{
 		Store: st, Audit: aud, Guard: guard, Templates: tpl, Engine: eng, Mocks: mocks,
 		WebhookSecrets: cfg.WebhookSecrets, WebhookMaxBodyBytes: cfg.WebhookMaxBodyBytes,
+		HTTPBearerToken: cfg.HTTPBearerToken, TrustHTTPMiddleware: cfg.TrustHTTPMiddleware,
 	}, nil
 }
 

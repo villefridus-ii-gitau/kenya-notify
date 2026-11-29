@@ -3,7 +3,6 @@ package routes
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -37,9 +36,9 @@ type RouteSpec struct {
 }
 
 var registry = []RouteSpec{
-	{ID: "system.health", Category: "system", Method: "GET", Path: PathHealth, Description: "Service health and active DB driver info"},
+	{ID: "system.health", Category: "system", Method: "GET", Path: PathHealth, Description: "Service liveness"},
 	{ID: "system.routes", Category: "system", Method: "GET", Path: PathRoutes, Description: "List predefined routes"},
-	{ID: "system.verify", Category: "system", Method: "POST", Path: PathVerifyRun, Description: "Execute live DB & HTTP compliance verification suite"},
+	{ID: "system.verify", Category: "system", Method: "POST", Path: PathVerifyRun, Description: "Execute an isolated sandbox verification suite"},
 	{ID: "phone.normalize", Category: "messages", Method: "POST", Path: PathPhoneNormalize, Description: "Normalize Kenyan MSISDN (+254...) and identify carrier"},
 	{ID: "messages.list_or_send", Category: "messages", Method: "GET/POST", Path: PathMessages, Description: "List notifications or dispatch with fallback & DPA/CA checks"},
 	{ID: "messages.batch", Category: "messages", Method: "POST", Path: PathMessagesBatch, Description: "Dispatch bulk notifications"},
@@ -98,13 +97,15 @@ func SuggestClosestPath(target string, candidates []string) string {
 	best := ""
 	t := strings.ToLower(target)
 	for _, c := range candidates {
+		if len(c)-len(t) > 6 || len(t)-len(c) > 6 {
+			continue
+		}
 		d := levenshtein(t, strings.ToLower(c))
 		if d < bestDist {
 			bestDist = d
 			best = c
 		}
 	}
-	sort.Strings(candidates)
 	if bestDist <= 6 {
 		return best
 	}

@@ -12,7 +12,7 @@ def main() -> None:
     if not url:
         print("2. Set KN_URL=http://localhost:8092 to exercise live calls.")
         return
-    c = KenyaNotifyClient(url)
+    c = KenyaNotifyClient(url, api_token=os.getenv("KENYA_NOTIFY_API_TOKEN"))
     print("2. Health:", c.health())
     print("3. Verification:", c.run_verification("python-kn")["passed"])
 

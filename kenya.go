@@ -140,7 +140,7 @@ func Redact(s string) string { return redaction.RedactString(s) }
 // IsStop reports whether text is an English or Kiswahili opt-out keyword.
 func IsStop(text string) (bool, string) { return compliance.IsStopKeyword(text) }
 
-// InQuietHours reports whether t is in the CA promotional quiet window (21:00–07:00 EAT).
+// InQuietHours reports whether t is outside the 07:00–19:00 EAT marketing window.
 func InQuietHours(t time.Time) bool { return compliance.IsQuietHoursEAT(t) }
 
 // NextWindow returns the next 07:00 EAT send window when t is inside quiet hours.
@@ -165,8 +165,8 @@ func ResolveWhatsAppPhoneNumberID(ctx context.Context, accessToken, baseURL stri
 	return provider.ResolveWhatsAppPhoneNumberID(ctx, accessToken, baseURL)
 }
 
-// IsRetryable reports whether err is a likely temporary provider failure that
-// is safe to retry. It works with any error returned by this library.
+// IsRetryable reports whether err is likely temporary. Verify the provider's
+// outcome before repeating a send whose acceptance is uncertain.
 func IsRetryable(err error) bool { return provider.IsRetryable(err) }
 
 // ErrorCodeOf returns a short machine-readable label for err, such as
@@ -215,7 +215,8 @@ func (o SendOptions) request() engine.SendRequest {
 type Option func(*config)
 
 type config struct {
-	notifyCfg notify.Config
+	notifyCfg     notify.Config
+	skipMigration bool
 }
 
 // WithSQL uses a dedicated SQL database. Dialect accepts postgres/mysql/sqlite
@@ -285,7 +286,7 @@ func WithSchema(name string) Option {
 	return func(c *config) { c.notifyCfg.SchemaName = name }
 }
 
-// WithAuditDB stores the immutable audit chain in a separate database.
+// WithAuditDB stores the tamper-evident audit chain in a separate database.
 func WithAuditDB(dialect, dsn string) Option {
 	return func(c *config) {
 		c.notifyCfg.AuditDBDialect, c.notifyCfg.AuditDBDSN = sqlstore.Dialect(dialect), dsn
@@ -295,6 +296,24 @@ func WithAuditDB(dialect, dsn string) Option {
 // WithWebhookSecrets configures HMAC authentication for inbound webhooks.
 func WithWebhookSecrets(s WebhookSecrets) Option {
 	return func(c *config) { c.notifyCfg.WebhookSecrets = s }
+}
+
+// WithHTTPBearerToken protects the administrative HTTP routes with a shared
+// bearer token. Its holder can access every tenant in this hub.
+func WithHTTPBearerToken(token string) Option {
+	return func(c *config) { c.notifyCfg.HTTPBearerToken = token }
+}
+
+// WithTrustedHTTPMiddleware delegates access control to the host's middleware
+// when embedding the handler with no built-in bearer token.
+func WithTrustedHTTPMiddleware() Option {
+	return func(c *config) { c.notifyCfg.TrustHTTPMiddleware = true }
+}
+
+// WithoutAutoMigrate skips table creation and migrations when the database
+// has already been provisioned.
+func WithoutAutoMigrate() Option {
+	return func(c *config) { c.skipMigration = true }
 }
 
 // WithMaxBodyBytes caps inbound HTTP request bodies (default 1 MiB).
@@ -375,7 +394,7 @@ func validateSendOptions(o *SendOptions) error {
 		}
 	case ChannelEmail:
 		if !strings.Contains(recipient, "@") {
-			return fmt.Errorf("kenyanotify: invalid email recipient %q (expected name@example.co.ke)", recipient)
+			return fmt.Errorf("kenyanotify: invalid email recipient (expected name@example.co.ke)")
 		}
 	case ChannelPush:
 		if recipient == "" {
@@ -412,7 +431,7 @@ func New(opts ...Option) (*Client, error) {
 			opt(&c)
 		}
 	}
-	c.notifyCfg.AutoMigrate = true
+	c.notifyCfg.AutoMigrate = !c.skipMigration
 	hub, err := notify.New(c.notifyCfg)
 	if err != nil {
 		return nil, err

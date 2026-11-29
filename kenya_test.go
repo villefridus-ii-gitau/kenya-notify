@@ -2,6 +2,7 @@ package kenyanotify_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -85,7 +86,8 @@ func TestClientImportAndUse(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	c.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/health", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status": "ok"`) {
+	var health map[string]string
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &health) != nil || health["status"] != "ok" {
 		t.Fatalf("Handler health: %d %s", rec.Code, rec.Body.String())
 	}
 }

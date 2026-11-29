@@ -26,7 +26,7 @@ safe := kenyanotify.Mask("0712345678") // 071****678
 
 // Check Kenyan messaging rules.
 isStop, keyword := kenyanotify.IsStop("TOKA")   // true, "TOKA"
-quiet := kenyanotify.InQuietHours(time.Now())   // 21:00–07:00 East Africa Time
+quiet := kenyanotify.InQuietHours(time.Now())   // 19:00–07:00 East Africa Time
 next := kenyanotify.NextWindow(time.Now())      // next 07:00 EAT
 ```
 
@@ -122,7 +122,7 @@ msg, err := client.Send(ctx, kenyanotify.SendOptions{
 | `Category` | `transactional`, `service`, `marketing` or `emergency` — controls quiet-hour rules. |
 | `Template` / `Vars` | A saved template code and its placeholder values. |
 | `Subject` | Email subject only. |
-| `IdempotencyKey` | Your own reference. Sending twice with the same key returns the first message instead of sending again. |
+| `IdempotencyKey` | A stable reference within the tenant. Reuse it to retrieve the original send and its current status. |
 | `ScheduleAt` | Send at a future time. |
 | `DeferQuiet` | Move promotional messages to 07:00 EAT if sent at night. |
 
@@ -147,15 +147,11 @@ valid, err := client.VerifyAudit(ctx, "my-tenant")
 
 ## 4. Mount the HTTP API in your own server
 
-```go
-mux := http.NewServeMux()
-err := client.Mount(mux, "/api/notify")
-http.ListenAndServe(":8092", mux)
-```
-
-Or use `client.Handler()` as a plain `http.Handler`. Your endpoints then live
-under `/api/notify/v1/...`, the webhook URLs under `/api/notify/v1/webhooks/...`,
-and a small web UI at `/api/notify/ui/`. See [CLI and HTTP API](api-and-cli.md).
+Use `client.Mount(mux, "/api/notify")` to serve the API at a prefix, or
+use `client.Handler()` directly. Configure `WithHTTPBearerToken(token)`
+for live administrative routes. If the host enforces access control on the
+handler, use `WithTrustedHTTPMiddleware()`. Configure webhook secrets
+independently. [HTTP setup and server timeouts](api-and-cli.md#2-serve-the-http-api-from-go)
 
 For full internal access (audit log, templates, store) use `client.Hub()`.
 
@@ -173,23 +169,23 @@ if err != nil {
         log.Println("slow down")
     }
     if kenyanotify.IsRetryable(err) {
-        // try again later
+        // Check the provider outcome before resending.
     }
-    log.Println(err) // already redacted and safe to log
+    log.Printf("notification failed (%s)", kenyanotify.ErrorCodeOf(err))
 }
 ```
 
-`msg` may still be returned on failure. Its `Status` will be `failed`,
-`blocked` or `scheduled`, and `Attempts` / `FailureReason` explain what
-happened. Setup errors are a `*kenyanotify.SetupError` and list all problems at
-once. See [troubleshooting](troubleshooting.md).
+`msg` may still be returned on failure. Inspect its status and attempts.
+If a provider accepted the message but the final storage write failed,
+reconcile the saved reservation with the provider before resending. Setup
+errors are returned as a `*kenyanotify.SetupError`. [Troubleshooting](troubleshooting.md)
 
 ## 6. Safety rules built in
 
 - Webhook signatures are checked in constant time; a missing secret means the
   webhook is rejected.
-- Message bodies are capped at 1 MiB and private data is redacted from logs.
+- HTTP request bodies are capped at 1 MiB by default.
 - A delivery report from one tenant cannot change another tenant's message.
-- Sending twice with the same idempotency key is safe.
-- Rate-limit and idempotency lookup failures stop sending rather than allowing
-  a burst of duplicates.
+- SQL workers reserve a message before calling a provider. Reusing the same
+  idempotency key returns the stored state, including an in-progress send.
+- Storage errors during opt-out, rate-limit or idempotency checks stop the send.

@@ -30,7 +30,7 @@ func NewSafaricomSMS(cfg SafaricomSMSConfig) *SafaricomSMS {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &SafaricomSMS{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+	return &SafaricomSMS{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 func (s *SafaricomSMS) Name() string           { return "safaricom_sms" }
@@ -50,9 +50,9 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 		"message":   req.Body,
 		"reference": req.MessageID,
 	})
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(s.cfg.Endpoint), bytes.NewReader(payload))
+	httpReq, err := newHTTPRequest(ctx, http.MethodPost, strings.TrimSpace(s.cfg.Endpoint), bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, configError(s.Name(), s.Channel(), err.Error())
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if s.cfg.Token != "" {
@@ -60,7 +60,7 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 	}
 	resp, err := s.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, transportError(s.Name(), s.Channel(), err)
 	}
 	defer resp.Body.Close()
 	raw, err := readResponse(resp.Body)
@@ -68,7 +68,7 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, safeHTTPError("Safaricom SMS", resp.StatusCode, raw)
+		return nil, httpFailure(s.Name(), s.Channel(), resp.StatusCode, raw)
 	}
 	var out map[string]any
 	_ = json.Unmarshal(raw, &out)

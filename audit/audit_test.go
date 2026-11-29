@@ -2,10 +2,22 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/kenya-notify/kenya-notify/store"
 	"github.com/kenya-notify/kenya-notify/store/nosql"
 )
+
+type tamperedStore struct{ store.Store }
+
+func (s tamperedStore) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	entries, err := s.Store.ListAudit(ctx, f)
+	if len(entries) > 0 {
+		entries[0].Action = "tampered"
+	}
+	return entries, err
+}
 
 func TestAuditHashChainAndTamperDetection(t *testing.T) {
 	ctx := context.Background()
@@ -32,10 +44,10 @@ func TestAuditHashChainAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected valid 2-entry chain, got %+v err=%v", ver, err)
 	}
 
-	// Simulate tampering with entry 1
-	e1.Action = "tampered"
-	_ = st.AppendAudit(ctx, e1)
-	bad, err := aud.VerifyChain(ctx, "gck")
+	if err := st.AppendAudit(ctx, e1); !errors.Is(err, store.ErrAuditConflict) {
+		t.Fatalf("existing sequence was not rejected: %v", err)
+	}
+	bad, err := NewLogger(tamperedStore{st}).VerifyChain(ctx, "gck")
 	if err != nil || bad.Valid || bad.BrokenAtSequence != 1 {
 		t.Fatalf("expected tamper detection at seq 1, got %+v err=%v", bad, err)
 	}

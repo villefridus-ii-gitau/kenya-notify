@@ -36,7 +36,7 @@ func TestAPIServerMountAndWorkflows(t *testing.T) {
 	defer hub.Close()
 
 	mux := http.NewServeMux()
-	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "/api/notify", WhatsAppSecret: "wa_sec"}); err != nil {
+	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "/api/notify", WhatsAppSecret: "wa_sec", WebhookTenantID: "gck"}); err != nil {
 		t.Fatal(err)
 	}
 

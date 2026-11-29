@@ -4,8 +4,11 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/mail"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +18,19 @@ import (
 	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/phone"
 	"github.com/kenya-notify/kenya-notify/provider"
+	"github.com/kenya-notify/kenya-notify/redaction"
 	"github.com/kenya-notify/kenya-notify/store"
 	"github.com/kenya-notify/kenya-notify/templates"
+)
+
+var (
+	// ErrInvalidRequest indicates an invalid send request or delivery report.
+	ErrInvalidRequest = errors.New("invalid notification request")
+	// ErrPersistence indicates that notification state could not be read or saved.
+	ErrPersistence = errors.New("notification storage operation failed")
+	// ErrReceiptPending indicates that the provider's dispatch reference has
+	// not been saved. A webhook caller can retry this receipt.
+	ErrReceiptPending = errors.New("delivery receipt has no matching dispatch")
 )
 
 // SendRequest specifies a notification to validate, render, and dispatch.
@@ -47,7 +61,10 @@ type Engine struct {
 	audit     *audit.Logger
 	providers map[store.Channel][]provider.Provider
 	clock     func() time.Time
+	claims    store.MessageStateStore
+	receipts  store.ProviderMessageStore
 	idemLocks keyedLocks
+	msgLocks  keyedLocks
 }
 
 // keyedLocks serializes concurrent sends that share an idempotency key while
@@ -58,32 +75,40 @@ type keyedLocks struct {
 }
 
 type keyedLockRef struct {
-	mu   sync.Mutex
+	gate chan struct{}
 	refs int
 }
 
-func (k *keyedLocks) lock(key string) func() {
+func (k *keyedLocks) lock(ctx context.Context, key string) (func(), error) {
 	k.mu.Lock()
 	if k.m == nil {
 		k.m = make(map[string]*keyedLockRef)
 	}
 	ref := k.m[key]
 	if ref == nil {
-		ref = &keyedLockRef{}
+		ref = &keyedLockRef{gate: make(chan struct{}, 1)}
 		k.m[key] = ref
 	}
 	ref.refs++
 	k.mu.Unlock()
 
-	ref.mu.Lock()
-	return func() {
-		ref.mu.Unlock()
+	unref := func() {
 		k.mu.Lock()
 		ref.refs--
 		if ref.refs == 0 {
 			delete(k.m, key)
 		}
 		k.mu.Unlock()
+	}
+	select {
+	case ref.gate <- struct{}{}:
+		return func() {
+			<-ref.gate
+			unref()
+		}, nil
+	case <-ctx.Done():
+		unref()
+		return nil, ctx.Err()
 	}
 }
 
@@ -92,6 +117,16 @@ func New(st store.Store, tpl *templates.Registry, guard *compliance.Guard, aud *
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+	operational := st
+	for {
+		split, ok := operational.(*store.SplitStore)
+		if !ok {
+			break
+		}
+		operational = split.Primary
+	}
+	claims, _ := operational.(store.MessageStateStore)
+	receipts, _ := operational.(store.ProviderMessageStore)
 	return &Engine{
 		store:     st,
 		templates: tpl,
@@ -99,6 +134,8 @@ func New(st store.Store, tpl *templates.Registry, guard *compliance.Guard, aud *
 		audit:     aud,
 		providers: map[store.Channel][]provider.Provider{},
 		clock:     clock,
+		claims:    claims,
+		receipts:  receipts,
 	}
 }
 
@@ -121,18 +158,104 @@ func safeContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+func normalizeChannel(ch store.Channel) store.Channel {
+	return store.Channel(strings.ToLower(strings.TrimSpace(string(ch))))
+}
+
+func normalizeRecipient(ch store.Channel, raw string) (string, string, error) {
+	raw = strings.TrimSpace(raw)
+	switch ch {
+	case store.ChannelSMS, store.ChannelWhatsApp:
+		e164, _, carrier, err := phone.Normalize(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("%w: invalid %s recipient: %w", ErrInvalidRequest, ch, err)
+		}
+		return e164, carrier, nil
+	case store.ChannelEmail:
+		address, err := mail.ParseAddress(raw)
+		if err != nil || strings.ContainsAny(raw, "\r\n") || len(address.Address) > 254 {
+			return "", "", fmt.Errorf("%w: invalid email recipient", ErrInvalidRequest)
+		}
+		return address.Address, "", nil
+	default:
+		if raw == "" {
+			return "", "", fmt.Errorf("%w: recipient is required", ErrInvalidRequest)
+		}
+		return raw, "", nil
+	}
+}
+
+func channelRecipient(msg *store.Message, ch store.Channel) (string, error) {
+	raw := msg.Recipient
+	if ch != msg.Channel {
+		switch ch {
+		case store.ChannelSMS, store.ChannelWhatsApp:
+			if msg.NormalizedPhone != "" {
+				raw = msg.NormalizedPhone
+			}
+		case store.ChannelEmail:
+			if address, ok := msg.Metadata["email"].(string); ok && address != "" {
+				raw = address
+			}
+		case store.ChannelPush:
+			if token, ok := msg.Metadata["push_token"].(string); ok && token != "" {
+				raw = token
+			}
+		}
+	}
+	recipient, _, err := normalizeRecipient(ch, raw)
+	return recipient, err
+}
+
+func storageError(operation string, err error) error {
+	return fmt.Errorf("%w: %s: %w", ErrPersistence, operation, err)
+}
+
 // Send validates, renders, compliance-checks, and delivers (or schedules) req across
 // its primary channel and any configured fallback channels.
 func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, error) {
 	ctx = safeContext(ctx)
-	if req.TenantID == "" || strings.TrimSpace(req.Recipient) == "" {
-		return nil, fmt.Errorf("tenant_id and recipient are required")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" || len(req.TenantID) > 90 || strings.ContainsRune(req.TenantID, 0) {
+		return nil, fmt.Errorf("%w: tenant_id must be 1–90 bytes", ErrInvalidRequest)
+	}
+	req.Channel = normalizeChannel(req.Channel)
 	if req.Channel == "" {
 		req.Channel = store.ChannelSMS
 	}
+	if !req.Channel.Valid() {
+		return nil, fmt.Errorf("%w: unsupported channel", ErrInvalidRequest)
+	}
+	fallback := make([]store.Channel, 0, min(len(req.FallbackChannels), 3))
+	seen := map[store.Channel]bool{req.Channel: true}
+	for _, ch := range req.FallbackChannels {
+		ch = normalizeChannel(ch)
+		if !ch.Valid() {
+			return nil, fmt.Errorf("%w: unsupported fallback channel", ErrInvalidRequest)
+		}
+		if !seen[ch] {
+			seen[ch] = true
+			fallback = append(fallback, ch)
+		}
+	}
+	req.Category = store.Category(strings.ToLower(strings.TrimSpace(string(req.Category))))
+	if req.Category != "" && !req.Category.Valid() {
+		return nil, fmt.Errorf("%w: unsupported category", ErrInvalidRequest)
+	}
+	if len(req.IdempotencyKey) > 255 || strings.ContainsRune(req.IdempotencyKey, 0) {
+		return nil, fmt.Errorf("%w: idempotency_key must be at most 255 bytes", ErrInvalidRequest)
+	}
+	var messageID string
 	if req.IdempotencyKey != "" {
-		unlock := e.idemLocks.lock(req.TenantID + "::" + req.IdempotencyKey)
+		digest := sha256.Sum256([]byte(req.IdempotencyKey))
+		messageID = fmt.Sprintf("msg_%x", digest[:16])
+		unlock, err := e.idemLocks.lock(ctx, req.TenantID+"::"+messageID)
+		if err != nil {
+			return nil, err
+		}
 		defer unlock()
 		existing, err := e.store.GetMessageByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
 		if err == nil && existing != nil {
@@ -140,21 +263,20 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		}
 		// A failed lookup must not silently turn into a duplicate send.
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("idempotency lookup failed: %w", err)
+			return nil, storageError("looking up idempotency key", err)
 		}
+	} else {
+		messageID = randID("msg")
 	}
 
 	now := e.clock()
-	recipient := strings.TrimSpace(req.Recipient)
-	var normE164, carrier string
+	recipient, carrier, err := normalizeRecipient(req.Channel, req.Recipient)
+	if err != nil {
+		return nil, err
+	}
+	var normE164 string
 	if req.Channel == store.ChannelSMS || req.Channel == store.ChannelWhatsApp {
-		e164, _, car, err := phone.Normalize(recipient)
-		if err != nil {
-			return nil, err
-		}
-		recipient = e164
-		normE164 = e164
-		carrier = car
+		normE164 = recipient
 	}
 
 	subj := req.Subject
@@ -176,20 +298,23 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 			body = tplBody
 		}
 		loc = usedLoc
-		if cat == "" {
+		if cat == "" || tplCat == store.CategoryMarketing {
 			cat = tplCat
 		}
 	}
 	if cat == "" {
 		cat = store.CategoryTransactional
 	}
+	if !cat.Valid() {
+		return nil, fmt.Errorf("%w: unsupported template category", ErrInvalidRequest)
+	}
 	if strings.TrimSpace(body) == "" {
-		return nil, fmt.Errorf("message body or valid template_code is required")
+		return nil, fmt.Errorf("%w: message body or valid template_code is required", ErrInvalidRequest)
 	}
 
 	segs, _, cost := templates.CalculateSMSSegments(body)
 	msg := &store.Message{
-		ID:               randID("msg"),
+		ID:               messageID,
 		TenantID:         req.TenantID,
 		IdempotencyKey:   req.IdempotencyKey,
 		Recipient:        recipient,
@@ -197,7 +322,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		Carrier:          carrier,
 		Channel:          req.Channel,
 		ActiveChannel:    req.Channel,
-		FallbackChannels: req.FallbackChannels,
+		FallbackChannels: fallback,
 		Category:         cat,
 		Locale:           loc,
 		TemplateCode:     req.TemplateCode,
@@ -205,7 +330,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		Body:             body,
 		Segments:         segs,
 		EstimatedCostKES: cost,
-		Status:           store.StatusQueued,
+		Status:           store.StatusSending,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 		Metadata:         req.Metadata,
@@ -213,33 +338,75 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 
 	deferUntil, compErr := e.guard.CheckSend(ctx, req.TenantID, recipient, req.Channel, cat, now, req.DeferOnQuietHours)
 	if compErr != nil {
-		msg.Status = store.StatusBlocked
-		msg.FailureReason = compErr.Error()
-		_ = e.store.SaveMessage(ctx, msg)
+		if !complianceBlocked(compErr) {
+			return nil, storageError("checking send policy", compErr)
+		}
+		msg.Status, msg.FailureReason = store.StatusBlocked, compErr.Error()
+	}
+
+	if req.ScheduleAt != nil && req.ScheduleAt.After(now) && (deferUntil == nil || req.ScheduleAt.After(*deferUntil)) {
+		deferUntil = req.ScheduleAt
+	}
+	if compErr == nil && deferUntil != nil && deferUntil.After(now) {
+		msg.Status = store.StatusScheduled
+		msg.ScheduledFor = deferUntil
+	}
+	created, err := e.reserveMessage(ctx, msg)
+	if err != nil {
+		return nil, storageError("reserving message", err)
+	}
+	if !created {
+		existing, err := e.store.GetMessage(ctx, msg.TenantID, msg.ID)
+		if err != nil {
+			return nil, storageError("loading reserved message", err)
+		}
+		if existing.IdempotencyKey != msg.IdempotencyKey || msg.IdempotencyKey == "" {
+			return nil, storageError("reserving message", errors.New("message ID collision"))
+		}
+		return existing, nil
+	}
+	if compErr != nil {
 		e.logAudit(ctx, req.TenantID, req.ActorID, "message.blocked", msg.ID, "blocked", map[string]any{"reason": compErr.Error(), "category": cat})
 		return msg, compErr
 	}
-
-	if req.ScheduleAt != nil && req.ScheduleAt.After(now) {
-		deferUntil = req.ScheduleAt
-	}
-	if deferUntil != nil && deferUntil.After(now) {
-		msg.Status = store.StatusScheduled
-		msg.ScheduledFor = deferUntil
-		if err := e.store.SaveMessage(ctx, msg); err != nil {
-			return nil, err
-		}
+	if msg.Status == store.StatusScheduled {
 		e.logAudit(ctx, req.TenantID, req.ActorID, "message.scheduled", msg.ID, "scheduled", map[string]any{"scheduled_for": deferUntil})
 		return msg, nil
 	}
 
-	return e.dispatchWithFallback(ctx, msg, req.ActorID)
+	return e.dispatchWithFallback(ctx, msg, req.ActorID, now)
 }
 
-func (e *Engine) dispatchWithFallback(ctx context.Context, msg *store.Message, actorID string) (*store.Message, error) {
+func complianceBlocked(err error) bool {
+	return errors.Is(err, compliance.ErrRecipientOptedOut) || errors.Is(err, compliance.ErrQuietHoursBlocked) ||
+		errors.Is(err, compliance.ErrRateLimitExceeded)
+}
+
+func (e *Engine) reserveMessage(ctx context.Context, msg *store.Message) (bool, error) {
+	if e.claims != nil {
+		return e.claims.InsertMessage(ctx, msg)
+	}
+	err := e.store.SaveMessage(ctx, msg)
+	return err == nil, err
+}
+
+func (e *Engine) updateMessage(ctx context.Context, before, after *store.Message) (bool, error) {
+	if e.claims != nil {
+		return e.claims.UpdateMessageIfCurrent(ctx, before, after)
+	}
+	err := e.store.SaveMessage(ctx, after)
+	return err == nil, err
+}
+
+func (e *Engine) dispatchWithFallback(ctx context.Context, msg *store.Message, actorID string, now time.Time) (*store.Message, error) {
 	channels := append([]store.Channel{msg.Channel}, msg.FallbackChannels...)
 	var lastErr error
+dispatch:
 	for _, ch := range channels {
+		if err := ctx.Err(); err != nil {
+			lastErr = err
+			break
+		}
 		e.mu.RLock()
 		provs := append([]provider.Provider(nil), e.providers[ch]...)
 		e.mu.RUnlock()
@@ -250,27 +417,31 @@ func (e *Engine) dispatchWithFallback(ctx context.Context, msg *store.Message, a
 			})
 			continue
 		}
-		targetRecipient := msg.Recipient
-		if ch == store.ChannelSMS || ch == store.ChannelWhatsApp {
-			if msg.NormalizedPhone == "" {
-				if e164, _, _, err := phone.Normalize(targetRecipient); err == nil {
-					targetRecipient = e164
-					msg.NormalizedPhone = e164
-				}
-			} else {
-				targetRecipient = msg.NormalizedPhone
+		targetRecipient, err := channelRecipient(msg, ch)
+		if err == nil && ch != msg.Channel {
+			_, err = e.guard.CheckDispatch(ctx, msg, targetRecipient, ch, e.dispatchTime(now), false)
+			if err != nil && !complianceBlocked(err) {
+				lastErr = storageError("checking fallback policy", err)
+				break
 			}
-		} else if ch == store.ChannelEmail {
-			if em, ok := msg.Metadata["email"].(string); ok && em != "" {
-				targetRecipient = em
-			}
-		} else if ch == store.ChannelPush {
-			if pt, ok := msg.Metadata["push_token"].(string); ok && pt != "" {
-				targetRecipient = pt
-			}
+		}
+		if err != nil {
+			lastErr = err
+			msg.Attempts = append(msg.Attempts, store.DeliveryAttempt{
+				AttemptedAt: e.dispatchTime(now), Channel: ch, Status: "skipped", Error: err.Error(),
+			})
+			continue
 		}
 
 		for _, p := range provs {
+			if err := ctx.Err(); err != nil {
+				lastErr = err
+				break dispatch
+			}
+			if msg.Category == store.CategoryMarketing && compliance.IsQuietHoursEAT(e.dispatchTime(now)) {
+				lastErr = compliance.ErrQuietHoursBlocked
+				break dispatch
+			}
 			start := time.Now()
 			res, err := p.Send(ctx, provider.DispatchRequest{
 				TenantID: msg.TenantID, MessageID: msg.ID, Channel: ch,
@@ -279,45 +450,63 @@ func (e *Engine) dispatchWithFallback(ctx context.Context, msg *store.Message, a
 			})
 			elapsed := time.Since(start).Milliseconds()
 			if err == nil && res != nil {
-				now := e.clock()
+				sentAt := e.dispatchTime(now)
 				msg.ActiveChannel = ch
 				msg.Provider = res.Provider
+				if msg.Provider == "" {
+					msg.Provider = p.Name()
+				}
 				msg.ProviderMessageID = res.ProviderMessageID
 				msg.Status = store.StatusSent
-				msg.SentAt = &now
-				msg.UpdatedAt = now
+				msg.SentAt = &sentAt
+				msg.UpdatedAt = sentAt
 				msg.FailureReason = ""
 				msg.Attempts = append(msg.Attempts, store.DeliveryAttempt{
-					AttemptedAt: now, Channel: ch, Provider: res.Provider,
+					AttemptedAt: sentAt, Channel: ch, Provider: msg.Provider,
 					ProviderMessageID: res.ProviderMessageID, Status: "sent", LatencyMs: elapsed,
 				})
-				if err := e.store.SaveMessage(ctx, msg); err != nil {
-					return nil, err
-				}
-				e.logAudit(ctx, msg.TenantID, actorID, "message.sent", msg.ID, "ok", map[string]any{
-					"channel": ch, "provider": res.Provider, "segments": msg.Segments,
+				return msg, e.finishDispatch(ctx, msg, actorID, "message.sent", "ok", map[string]any{
+					"channel": ch, "provider": msg.Provider, "segments": msg.Segments,
 				})
-				return msg, nil
 			}
 			if err == nil {
 				err = fmt.Errorf("empty provider result")
 			}
 			lastErr = err
 			msg.Attempts = append(msg.Attempts, store.DeliveryAttempt{
-				AttemptedAt: e.clock(), Channel: ch, Provider: p.Name(),
-				Status: "failed", Error: err.Error(), LatencyMs: elapsed,
+				AttemptedAt: e.dispatchTime(now), Channel: ch, Provider: p.Name(),
+				Status: "failed", Error: redaction.RedactString(err.Error()), LatencyMs: elapsed,
 			})
 		}
 	}
 
 	msg.Status = store.StatusFailed
-	msg.UpdatedAt = e.clock()
+	msg.UpdatedAt = e.dispatchTime(now)
 	if lastErr != nil {
-		msg.FailureReason = lastErr.Error()
+		msg.FailureReason = redaction.RedactString(lastErr.Error())
 	}
-	_ = e.store.SaveMessage(ctx, msg)
-	e.logAudit(ctx, msg.TenantID, actorID, "message.failed", msg.ID, "failed", map[string]any{"reason": msg.FailureReason})
+	if err := e.finishDispatch(ctx, msg, actorID, "message.failed", "failed", map[string]any{"reason": msg.FailureReason}); err != nil {
+		return msg, err
+	}
 	return msg, fmt.Errorf("all delivery attempts failed: %w", lastErr)
+}
+
+func (e *Engine) dispatchTime(now time.Time) time.Time {
+	if current := e.clock(); current.After(now) {
+		return current
+	}
+	return now
+}
+
+func (e *Engine) finishDispatch(ctx context.Context, msg *store.Message, actor, action, outcome string, details map[string]any) error {
+	// A provider may have accepted the message just as the caller disconnected.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := e.store.SaveMessage(ctx, msg); err != nil {
+		return storageError("persisting delivery outcome", err)
+	}
+	e.logAudit(ctx, msg.TenantID, actor, action, msg.ID, outcome, details)
+	return nil
 }
 
 // SendBatch sends multiple requests and returns per-item results without aborting the batch.
@@ -338,71 +527,202 @@ func (e *Engine) SendBatch(ctx context.Context, reqs []SendRequest) ([]*store.Me
 	return out, okCnt, failCnt
 }
 
-// ProcessScheduled dispatches due StatusScheduled messages whose ScheduledFor <= now.
+// ProcessScheduled dispatches up to 100 due messages whose ScheduledFor <= now.
 func (e *Engine) ProcessScheduled(ctx context.Context, tenantID string, now time.Time) (int, error) {
 	ctx = safeContext(ctx)
-	list, err := e.store.ListMessages(ctx, store.Filter{TenantID: tenantID, Status: store.StatusScheduled})
+	const maxMessages = 100
+	list, err := e.store.ListMessages(ctx, store.Filter{
+		TenantID: tenantID, Status: store.StatusScheduled, DueBefore: &now, Limit: maxMessages,
+	})
 	if err != nil {
 		return 0, err
 	}
 	dispatched := 0
-	for _, m := range list {
-		if m.ScheduledFor != nil && !m.ScheduledFor.After(now) {
-			if _, err := e.dispatchWithFallback(ctx, m, "scheduler"); err == nil {
-				dispatched++
-			}
+	for _, m := range list[:min(len(list), maxMessages)] {
+		if err := ctx.Err(); err != nil {
+			return dispatched, err
+		}
+		sent, err := e.processScheduled(ctx, m, now)
+		if err != nil {
+			return dispatched, err
+		}
+		if sent {
+			dispatched++
 		}
 	}
 	return dispatched, nil
 }
 
+func (e *Engine) processScheduled(ctx context.Context, candidate *store.Message, now time.Time) (bool, error) {
+	unlock, err := e.msgLocks.lock(ctx, candidate.TenantID+"::"+candidate.ID)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	msg, err := e.store.GetMessage(ctx, candidate.TenantID, candidate.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if msg.Status != store.StatusScheduled || msg.ScheduledFor == nil || msg.ScheduledFor.After(now) {
+		return false, nil
+	}
+	recipient, err := channelRecipient(msg, msg.Channel)
+	if err != nil {
+		return false, err
+	}
+	now = e.dispatchTime(now)
+	deferUntil, err := e.guard.CheckDispatch(ctx, msg, recipient, msg.Channel, now, true)
+	next := *msg
+	next.UpdatedAt = now
+	switch {
+	case complianceBlocked(err):
+		next.Status, next.FailureReason = store.StatusBlocked, err.Error()
+	case err != nil:
+		return false, storageError("checking scheduled send policy", err)
+	case deferUntil != nil:
+		next.ScheduledFor = deferUntil
+	default:
+		next.Status = store.StatusSending
+	}
+	changed, err := e.updateMessage(ctx, msg, &next)
+	if err != nil || !changed {
+		return false, err
+	}
+	if next.Status == store.StatusBlocked {
+		e.logAudit(ctx, msg.TenantID, "scheduler", "message.blocked", msg.ID, "blocked", map[string]any{"reason": next.FailureReason})
+	}
+	if next.Status != store.StatusSending {
+		return false, nil
+	}
+	_, err = e.dispatchWithFallback(ctx, &next, "scheduler", now)
+	if errors.Is(err, ErrPersistence) || ctx.Err() != nil {
+		return false, err
+	}
+	return err == nil, nil
+}
+
 // IngestDeliveryReport processes provider DLRs and inbound replies (including Kenyan STOP/TOKA opt-outs).
 func (e *Engine) IngestDeliveryReport(ctx context.Context, tenantID string, rep *provider.DeliveryReport) (*store.Message, *store.OptOutRecord, error) {
 	ctx = safeContext(ctx)
-	if rep == nil {
-		return nil, nil, fmt.Errorf("nil delivery report")
+	if rep == nil || strings.TrimSpace(tenantID) == "" {
+		return nil, nil, fmt.Errorf("%w: tenant and delivery report are required", ErrInvalidRequest)
+	}
+	eventID := randID("wh")
+	if rep.ProviderMessageID != "" {
+		fingerprint := sha256.Sum256([]byte(rep.Provider + "\x00" + rep.ProviderMessageID + "\x00" + string(rep.Status)))
+		eventID = fmt.Sprintf("wh_%x", fingerprint[:16])
 	}
 	ev := &store.WebhookEvent{
-		ID: randID("wh"), TenantID: tenantID, Provider: rep.Provider,
+		ID: eventID, TenantID: tenantID, Provider: rep.Provider,
 		EventType: string(rep.Status), ExternalID: rep.ProviderMessageID,
-		Recipient: rep.Recipient, Payload: rep.Raw, ReceivedAt: e.clock(),
+		Recipient: rep.Recipient, Payload: redaction.RedactMap(rep.Raw), ReceivedAt: e.clock(),
 	}
-	_ = e.store.SaveWebhookEvent(ctx, ev)
+	if err := e.store.SaveWebhookEvent(ctx, ev); err != nil {
+		return nil, nil, storageError("saving webhook event", err)
+	}
 
 	var optOut *store.OptOutRecord
 	if isStop, kw := compliance.IsStopKeyword(rep.InboundText); isStop && rep.Recipient != "" {
-		rec, err := e.guard.RecordOptOut(ctx, tenantID, rep.Recipient, "all", kw, "inbound "+kw+" keyword")
-		if err == nil {
-			optOut = rec
+		lockKey := tenantID + "::optout::" + phone.RecipientForms(rep.Recipient)[0]
+		unlock, err := e.msgLocks.lock(ctx, lockKey)
+		if err != nil {
+			return nil, nil, err
 		}
+		opted, rec, err := e.guard.IsOptedOut(ctx, tenantID, rep.Recipient, "all")
+		if err == nil && !opted {
+			rec, err = e.guard.RecordOptOut(ctx, tenantID, rep.Recipient, "all", kw, "inbound "+kw+" keyword")
+		}
+		unlock()
+		if err != nil {
+			return nil, nil, storageError("recording inbound opt-out", err)
+		}
+		optOut = rec
 	}
 
-	if rep.ProviderMessageID == "" {
+	switch rep.Status {
+	case store.StatusSent, store.StatusDelivered, store.StatusRead, store.StatusFailed:
+	default:
 		return nil, optOut, nil
+	}
+	if rep.ProviderMessageID == "" || rep.Provider == "" {
+		return nil, optOut, nil
+	}
+	msg, err := e.findReceipt(ctx, tenantID, rep)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, optOut, ErrReceiptPending
+	}
+	if err != nil {
+		return nil, optOut, storageError("looking up delivery receipt", err)
+	}
+	unlock, err := e.msgLocks.lock(ctx, msg.TenantID+"::"+msg.ID)
+	if err != nil {
+		return nil, optOut, err
+	}
+	defer unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, optOut, err
+		}
+		msg, err = e.store.GetMessage(ctx, msg.TenantID, msg.ID)
+		if err != nil {
+			return nil, optOut, storageError("loading receipt message", err)
+		}
+		if !shouldApplyReceipt(msg.Status, rep.Status) {
+			return msg, optOut, nil
+		}
+		next := *msg
+		next.Status = rep.Status
+		next.UpdatedAt = e.clock()
+		if next.DeliveredAt == nil && (rep.Status == store.StatusDelivered || rep.Status == store.StatusRead) {
+			delivered := rep.OccurredAt
+			if delivered.IsZero() || (msg.SentAt != nil && delivered.Before(*msg.SentAt)) || delivered.After(next.UpdatedAt) {
+				delivered = next.UpdatedAt
+			}
+			next.DeliveredAt = &delivered
+		}
+		next.FailureReason = ""
+		if rep.Status == store.StatusFailed {
+			next.FailureReason = redaction.RedactString(rep.FailureReason)
+		}
+		changed, err := e.updateMessage(ctx, msg, &next)
+		if err != nil {
+			return nil, optOut, storageError("saving delivery receipt", err)
+		}
+		if changed {
+			e.logAudit(ctx, next.TenantID, "webhook:"+rep.Provider, "message.dlr."+string(rep.Status), next.ID, "ok", nil)
+			return &next, optOut, nil
+		}
+	}
+}
+
+func (e *Engine) findReceipt(ctx context.Context, tenantID string, rep *provider.DeliveryReport) (*store.Message, error) {
+	if e.receipts != nil {
+		return e.receipts.GetProviderMessage(ctx, tenantID, rep.Provider, rep.ProviderMessageID)
 	}
 	msg, err := e.store.GetMessageByProviderID(ctx, rep.ProviderMessageID)
-	if err != nil || msg == nil {
-		return nil, optOut, nil
+	if err != nil {
+		return nil, err
 	}
-	// A provider message ID must never let one tenant mutate another tenant's
-	// message through a webhook.
-	if msg.TenantID != tenantID {
-		return nil, optOut, fmt.Errorf("delivery report rejected: provider message ID belongs to another tenant")
+	if msg == nil || msg.TenantID != tenantID || msg.Provider != rep.Provider || msg.ProviderMessageID != rep.ProviderMessageID {
+		return nil, store.ErrNotFound
 	}
-	if rep.Status != "" {
-		msg.Status = rep.Status
-		now := e.clock()
-		msg.UpdatedAt = now
-		if rep.Status == store.StatusDelivered {
-			msg.DeliveredAt = &now
-		}
-		if rep.FailureReason != "" {
-			msg.FailureReason = rep.FailureReason
-		}
-		_ = e.store.SaveMessage(ctx, msg)
-		e.logAudit(ctx, msg.TenantID, "webhook:"+rep.Provider, "message.dlr."+string(rep.Status), msg.ID, "ok", nil)
+	return msg, nil
+}
+
+func shouldApplyReceipt(current, reported store.MessageStatus) bool {
+	switch current {
+	case store.StatusSent:
+		return reported != store.StatusSent
+	case store.StatusDelivered:
+		return reported == store.StatusRead
+	case store.StatusFailed:
+		return reported == store.StatusDelivered || reported == store.StatusRead
+	default:
+		return false
 	}
-	return msg, optOut, nil
 }
 
 func (e *Engine) logAudit(ctx context.Context, tenantID, actor, action, resID, outcome string, details map[string]any) {
@@ -412,10 +732,13 @@ func (e *Engine) logAudit(ctx context.Context, tenantID, actor, action, resID, o
 	if actor == "" {
 		actor = "system"
 	}
-	_, _ = e.audit.Record(ctx, audit.Event{
+	_, err := e.audit.Record(ctx, audit.Event{
 		TenantID: tenantID, ActorID: actor, Action: action,
 		ResourceType: "message", ResourceID: resID, Outcome: outcome, Details: details,
 	})
+	if err != nil {
+		slog.ErrorContext(ctx, "could not record notification audit entry", "action", action)
+	}
 }
 
 func randID(prefix string) string { return id.New(prefix) }

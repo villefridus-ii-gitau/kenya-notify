@@ -36,7 +36,7 @@ func NewAfricasTalkingSMS(cfg AfricasTalkingConfig) *AfricasTalkingSMS {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &AfricasTalkingSMS{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+	return &AfricasTalkingSMS{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 func (a *AfricasTalkingSMS) Name() string           { return "africastalking" }
@@ -52,7 +52,7 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 	}
 	e164, _, _, err := phone.Normalize(req.Recipient)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Provider: a.Name(), Channel: a.Channel(), Code: ErrInvalidRecipient, Message: "invalid Kenyan phone number", Cause: err}
 	}
 	form := url.Values{}
 	form.Set("username", a.cfg.Username)
@@ -63,9 +63,9 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 	}
 
 	endpoint := strings.TrimRight(a.cfg.BaseURL, "/") + "/version1/messaging"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	httpReq, err := newHTTPRequest(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, configError(a.Name(), a.Channel(), err.Error())
 	}
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	httpReq.Header.Set("Accept", "application/json")
@@ -73,7 +73,7 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, transportError(a.Name(), a.Channel(), err)
 	}
 	defer resp.Body.Close()
 	raw, err := readResponse(resp.Body)
@@ -81,28 +81,39 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, safeHTTPError("Africa's Talking", resp.StatusCode, raw)
+		return nil, httpFailure(a.Name(), a.Channel(), resp.StatusCode, raw)
 	}
 
 	var parsed struct {
 		SMSMessageData struct {
 			Recipients []struct {
 				StatusCode int    `json:"statusCode"`
-				Status     string `json:"status"`
 				MessageID  string `json:"messageId"`
 				Cost       string `json:"cost"`
 			} `json:"Recipients"`
 		} `json:"SMSMessageData"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("decoding Africa's Talking response: %w", err)
+		return nil, &Error{Provider: a.Name(), Channel: a.Channel(), Code: ErrUpstream, Message: "could not decode provider response", Cause: err}
 	}
 	if len(parsed.SMSMessageData.Recipients) == 0 {
-		return nil, fmt.Errorf("Africa's Talking returned no recipient status")
+		return nil, rejection(a.Name(), a.Channel(), "provider returned no recipient status", ErrUpstream)
 	}
 	rec := parsed.SMSMessageData.Recipients[0]
-	if rec.StatusCode >= 400 {
-		return nil, fmt.Errorf("Africa's Talking rejected recipient: %s (%d)", rec.Status, rec.StatusCode)
+	if rec.StatusCode < 100 || rec.StatusCode > 102 {
+		code := ErrRejected
+		switch rec.StatusCode {
+		case 403, 404:
+			code = ErrInvalidRecipient
+		case 405:
+			code = ErrInsufficientFunds
+		case 500, 501:
+			code = ErrUpstream
+		}
+		return nil, rejection(a.Name(), a.Channel(), fmt.Sprintf("provider rejected recipient (status %d)", rec.StatusCode), code)
+	}
+	if rec.MessageID == "" {
+		return nil, rejection(a.Name(), a.Channel(), "provider omitted the message ID", ErrUpstream)
 	}
 	return &DispatchResult{
 		Provider:          "africastalking",
@@ -115,13 +126,15 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 // ParseAfricasTalkingWebhook parses both Africa's Talking DLR (id, status, phoneNumber)
 // and inbound two-way SMS webhooks (from, text, id).
 func ParseAfricasTalkingWebhook(form url.Values) *DeliveryReport {
-	statusRaw := strings.ToLower(form.Get("status"))
-	st := store.StatusDelivered
+	statusRaw := strings.ToLower(strings.TrimSpace(form.Get("status")))
+	var st store.MessageStatus
 	var failReason string
 	switch statusRaw {
-	case "sent", "submitted":
+	case "sent", "submitted", "buffered":
 		st = store.StatusSent
-	case "failed", "rejected":
+	case "success", "delivered":
+		st = store.StatusDelivered
+	case "failed", "rejected", "expired":
 		st = store.StatusFailed
 		failReason = form.Get("failureReason")
 	}

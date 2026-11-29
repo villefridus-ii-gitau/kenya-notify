@@ -2,6 +2,25 @@
   "name": "@kenya-notify/sdk",
   "version": "0.1.0",
   "type": "module",
-  "description": "TypeScript SDK client for Kenya Notify (SMS, WhatsApp, Email, Push, DPA §37 & CA compliance)",
-  "main": "index.ts"
+  "description": "HTTP SDK for Kenya Notify",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "node --test index.test.ts"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
 }

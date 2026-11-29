@@ -8,7 +8,7 @@ import (
 )
 
 func TestNotifyCLI(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "kenya-notify")
+	bin := filepath.Join(t.TempDir(), "kenya-notify.exe")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, out)
 	}

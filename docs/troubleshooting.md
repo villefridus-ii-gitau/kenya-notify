@@ -13,7 +13,7 @@ see and the fix.
 | `unknown provider "txtsms"; did you mean "textsms"?` | Provider name misspelled. | Use the suggested name. |
 | `unknown channel "smss"; did you mean "sms"?` | Typo in `Channel`. | Use `ChannelSMS`, `ChannelWhatsApp`, `ChannelEmail` or `ChannelPush`. |
 | `unknown category` | Category typo. | Use `transactional`, `service`, `marketing` or `emergency`. |
-| `BaseURL must be an absolute http(s) URL` | A sandbox override was missing the scheme. | Use `http://localhost:8080` or `https://...`. |
+| `BaseURL must use HTTPS or loopback HTTP` | The provider override is missing a scheme or uses cleartext on a remote host. | Use HTTPS for remote providers and loopback HTTP for local tests. |
 | `did you mean partner_id?` | Credential key misspelled. | Use the suggested key. |
 
 All setup problems are returned together as `*kenyanotify.SetupError`, so fix
@@ -30,7 +30,7 @@ the whole list at once. Keys are case-insensitive: `api_key`, `apiKey` and
 | `no provider configured for channel email` | That channel wasn't included in setup. | Add `EmailProvider`, or don't send to that channel. |
 | `all delivery attempts failed` | Every provider rejected the message. | Read `message.Attempts` and `message.FailureReason` for the exact provider error. |
 | `ErrRecipientOptedOut` | The recipient sent STOP/TOKA. | Do not message them again unless they consent again. You can review with `IsOptedOut`. |
-| `ErrQuietHoursBlocked` | A marketing message was sent between 21:00 and 07:00 EAT. | Use `DeferQuiet: true` or `Category: transactional` for genuine alerts. |
+| `ErrQuietHoursBlocked` | A marketing message was attempted between 19:00 and 07:00 EAT. | Use `DeferQuiet: true` and run the scheduler. |
 | `ErrRateLimitExceeded` | Too many messages to one recipient in an hour. | Raise `WithRateLimit(n)` or wait. |
 
 ## Provider error codes
@@ -46,20 +46,20 @@ Use `kenyanotify.ErrorCodeOf(err)` to see the code, and
 | `insufficient_funds` | No credit or balance. | Top up the provider account. |
 | `rate_limited` | Too many requests to the provider. | Wait and retry; `IsRetryable` will be true. |
 | `rejected` | The provider refused the message (e.g. Meta 24-hour window rule). | Use an approved template for WhatsApp, or check the sender ID. |
-| `timeout` / `unavailable` | Network problem or provider outage. | Safe to retry later. |
+| `timeout` / `unavailable` | Network problem or provider outage. | Check whether the provider accepted the message before resending. |
 | `invalid_config` | Missing endpoint, sender or address. | Read the error text; it names the missing field. |
 
-Error messages are redacted on purpose, so you will never see the full API key
-or phone number in them. This is not a bug.
+Use provider error codes for logs. Limit access to stored attempts and
+failure details, which can contain information from the provider.
 
 ## Webhook problems
 
 | Symptom | Fix |
 | --- | --- |
 | HTTP 401 with `invalid WhatsApp X-Hub-Signature-256` | Set `AppSecret` in `WhatsAppSetup` to the same app secret used in Meta, and paste the raw body without re-serialising JSON. |
-| HTTP 401 with `invalid generic webhook signature` | Send `X-Kenya-Notify-Signature: sha256=<hex HMAC>` computed over the exact raw body, or leave `GenericSecret` unset while testing locally. |
-| Meta GET challenge returns nothing | Set `VerifyToken` and call the URL with `hub.verify_token` and `hub.challenge` query parameters. |
-| Status stays `sent` forever | Webhook is not configured, or the provider's `provider_message_id` is not being passed back. Check `message.ProviderMessageID`. |
+| HTTP 401 with `invalid generic webhook signature` | Set `GenericSecret` and send `X-Kenya-Notify-Signature: sha256=<hex HMAC>` computed over the exact raw body. |
+| Meta GET challenge fails | Set `VerifyToken` and check `hub.mode=subscribe`, `hub.verify_token` and `hub.challenge`. |
+| Status stays `sent` | Check the callback configuration, tenant binding, provider name and `provider_message_id`. |
 | STOP/TOKA not recorded | Inbound replies must arrive via a webhook with `inbound_text` (generic) or a Meta message event. |
 
 ## Useful checks
@@ -72,16 +72,16 @@ or phone number in them. This is not a bug.
 ./bin/kenya-notify normalize --phone 0712345678
 
 # Run database/HTTP/compliance checks
-./bin/kenya-notify verify --db-dialect sqlite --db-dsn notify.db
+./bin/kenya-notify verify
 
 # Check the audit chain
-./bin/kenya-notify verify-audit --tenant my-tenant
+./bin/kenya-notify verify-audit --db-dialect sqlite --db-dsn notify.db --tenant my-tenant
 ```
 
 In Go, inspect a failed message directly:
 
 ```go
-if err != nil || msg.Status == kenyanotify.StatusFailed {
+if msg != nil && (err != nil || msg.Status == kenyanotify.StatusFailed) {
     fmt.Println(msg.FailureReason)
     for _, a := range msg.Attempts {
         fmt.Printf("%s: %s (%d ms)\n", a.Provider, a.Error, a.LatencyMs)

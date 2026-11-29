@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kenya-notify/kenya-notify/notify"
+	"github.com/kenya-notify/kenya-notify/provider"
 	"github.com/kenya-notify/kenya-notify/routes"
 	"github.com/kenya-notify/kenya-notify/store"
 	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
@@ -74,11 +75,12 @@ func (r *VerificationReport) FormatText() string {
 
 // Options configures a Runner targeting BaseURL or an in-process http.Handler.
 type Options struct {
-	BaseURL    string
-	Handler    http.Handler
-	Hub        *notify.NotifyHub
-	TenantID   string
-	HTTPClient *http.Client
+	BaseURL     string
+	Handler     http.Handler
+	Hub         *notify.NotifyHub
+	TenantID    string
+	HTTPClient  *http.Client
+	BearerToken string
 }
 
 // Runner executes live Kenya Notify HTTP & database checks.
@@ -91,20 +93,24 @@ func NewRunner(opts Options) *Runner {
 		opts.TenantID = "verify-notify"
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		opts.HTTPClient = &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &Runner{opts: opts}
 }
 
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	baseURL := strings.TrimRight(r.opts.BaseURL, "/")
+	remote := baseURL != ""
 	if baseURL == "" {
 		if r.opts.Handler == nil {
 			return nil, fmt.Errorf("verify.Runner requires BaseURL or Handler")
 		}
-		srv := httptest.NewServer(r.opts.Handler)
-		defer srv.Close()
-		baseURL = srv.URL
+		baseURL = "http://localhost"
 	}
 
 	rep := &VerificationReport{TenantID: r.opts.TenantID, Passed: true}
@@ -151,6 +157,10 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 	}
 	record("Kenyan MSISDN normalize & carrier classification", err, "0712345678 -> +254712345678 (safaricom)")
 
+	if remote {
+		return rep, nil
+	}
+
 	// 4. Upsert + Render Bilingual EN/SW Template
 	code, body, err = r.callJSON(ctx, http.MethodPost, baseURL+routes.PathTemplates, map[string]any{
 		"tenant_id": r.opts.TenantID,
@@ -182,10 +192,9 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 		"template_code": "verify_visit", "locale": "sw", "vars": map[string]any{"name": "Jane", "time": "10:00"},
 		"idempotency_key": idem,
 	})
-	var msgID, provMsgID string
+	var msgID string
 	if err == nil && code == 201 {
 		msgID = jsonStringField(body, "id")
-		provMsgID = jsonStringField(body, "provider_message_id")
 		code2, body2, err2 := r.callJSON(ctx, http.MethodPost, baseURL+routes.PathMessages, map[string]any{
 			"tenant_id": r.opts.TenantID, "recipient": "0712345678", "channel": "sms",
 			"template_code": "verify_visit", "locale": "sw", "vars": map[string]any{"name": "Jane", "time": "10:00"},
@@ -201,9 +210,7 @@ func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
 
 	// 6. Africa's Talking DLR + Inbound TOKA Opt-Out & DPA §37 Enforcement
 	form := url.Values{}
-	form.Set("id", provMsgID)
-	form.Set("status", "Delivered")
-	form.Set("phoneNumber", "+254799001122")
+	form.Set("from", "+254799001122")
 	form.Set("text", "TOKA")
 	whCode, whBody, whErr := r.callForm(ctx, baseURL+routes.PathWebhookAfricasTalking+"?tenant_id="+url.QueryEscape(r.opts.TenantID), form)
 	if whErr == nil && whCode != 200 {
@@ -245,27 +252,43 @@ func (r *Runner) callJSON(ctx context.Context, method, endpoint string, payload 
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := r.opts.HTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, raw, err
+	return r.do(req)
 }
 
 func (r *Runner) callForm(ctx context.Context, endpoint string, form url.Values) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	encoded := form.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(encoded))
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if r.opts.Hub != nil {
+		secret := r.opts.Hub.WebhookSecrets.AfricasTalkingSecret
+		req.Header.Set("X-Kenya-Notify-Signature", provider.SignSharedSecret(secret, []byte(encoded)))
+	}
+	return r.do(req)
+}
+
+func (r *Runner) do(req *http.Request) (int, []byte, error) {
+	if r.opts.BearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+r.opts.BearerToken)
+	}
+	if r.opts.BaseURL == "" {
+		rec := httptest.NewRecorder()
+		req.RequestURI = req.URL.RequestURI()
+		r.opts.Handler.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes(), nil
+	}
 	resp, err := r.opts.HTTPClient.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	const maxResponse = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if len(raw) > maxResponse {
+		return 0, nil, fmt.Errorf("verification response exceeds %d bytes", maxResponse)
+	}
 	return resp.StatusCode, raw, err
 }
 

@@ -52,7 +52,7 @@ go run ./examples/go/multichannel_fallback
 ## Python
 
 The Python package has no dependencies and can normalise numbers without a
-server:
+server. Install it from a checkout with `python -m pip install ./sdk/python`.
 
 ```python
 from kenya_notify import normalize_kenyan_phone, redact_kenya_pii
@@ -64,15 +64,18 @@ print(redact_kenya_pii("Call 0712345678"))   # Call [REDACTED_PHONE]
 To send messages, start the Go server first:
 
 ```bash
-./bin/kenya-notify serve --addr :8092
+./bin/kenya-notify serve
 ```
 
 Then:
 
 ```python
 from kenya_notify import KenyaNotifyClient
+import os
 
-client = KenyaNotifyClient("http://localhost:8092")
+client = KenyaNotifyClient(
+    "http://localhost:8092", api_token=os.getenv("KENYA_NOTIFY_API_TOKEN")
+)
 print(client.health())
 
 client.send({
@@ -92,15 +95,24 @@ PYTHONPATH=sdk/python python3 examples/python/quickstart.py
 
 ## TypeScript
 
-The TypeScript package uses the browser/Node `fetch` API and has no
-dependencies:
+The TypeScript package has zero runtime dependencies and uses native
+`fetch`. Build the JavaScript and declarations from a checkout using
+Node 22.18 or later.
+
+```bash
+cd sdk/typescript
+npm ci
+npm run build
+```
 
 ```ts
-import { KenyaNotifyClient, normalizeKenyanPhone } from './sdk/typescript/index.ts';
+import { KenyaNotifyClient, normalizeKenyanPhone } from './sdk/typescript/dist/index.js';
 
 console.log(normalizeKenyanPhone('0712345678')); // +254712345678
 
-const client = new KenyaNotifyClient('http://localhost:8092');
+const client = new KenyaNotifyClient('http://localhost:8092', {
+  apiToken: process.env.KENYA_NOTIFY_API_TOKEN,
+});
 console.log(await client.health());
 
 await client.send({
@@ -111,10 +123,14 @@ await client.send({
 });
 ```
 
-Run the sample with a TypeScript runner such as `tsx`:
+The HTTP clients default to a 15-second timeout and reject redirects. Pass
+the administrative bearer from a trusted environment. Browser applications
+can use the host's authenticated backend to act on their behalf.
+
+Run the sample with Node 22.18 or later.
 
 ```bash
-npx tsx examples/typescript/quickstart.ts
+node examples/typescript/quickstart.ts
 ```
 
 ## Which one should I use?

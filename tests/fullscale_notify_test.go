@@ -132,14 +132,14 @@ func TestFullScaleMultiDatabaseKenyaNotify(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "/api/notify"}); err != nil {
+	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "/api/notify", HTTPBearerToken: "integration-token"}); err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
 	rep, err := verify.NewRunner(verify.Options{
-		BaseURL: ts.URL + "/api/notify", Hub: hub, TenantID: tenant,
+		BaseURL: ts.URL + "/api/notify", Hub: hub, TenantID: tenant, BearerToken: "integration-token",
 	}).RunAll(ctx)
 	if err != nil || !rep.Passed {
 		t.Fatalf("verify runner failed: err=%v\n%s", err, rep.FormatText())

@@ -16,7 +16,8 @@ have sent a message and understood what the library did for you.
 
 ## 1. Install the library
 
-You need Go 1.26 or newer. In your project folder run:
+Use a patched Go release, at least 1.26.11 in the 1.26 series or 1.27.4 in
+the 1.27 series. From your project folder, install the library.
 
 ```bash
 go get github.com/kenya-notify/kenya-notify
@@ -183,7 +184,7 @@ Keep secrets in environment variables, not in source code.
 | Field | Meaning |
 | --- | --- |
 | `ID` | The library's ID for this message. Keep it for support questions. |
-| `Status` | `sent` means the provider accepted it. `delivered` / `read` arrive later by webhook. `failed` means no provider succeeded. |
+| `Status` | `sent` means the provider acknowledged acceptance. `delivered` and `read` arrive later by webhook. `failed` means the engine received no acceptance. |
 | `Provider` | Which company actually sent it. If WhatsApp failed, this will show the SMS provider. |
 | `Attempts` | One entry per try, including failures — useful when debugging. |
 | `FailureReason` | Why it failed, if it did. Private details are removed. |
@@ -218,7 +219,7 @@ Provider failures include a code you can check in your own code:
 if err != nil {
     fmt.Println(kenyanotify.ErrorCodeOf(err)) // e.g. "authentication_failed"
     if kenyanotify.IsRetryable(err) {
-        // safe to try again later
+        // Reconcile the provider outcome before resending.
     }
 }
 ```

@@ -19,7 +19,7 @@
 </head>
 <body>
   <h1>Kenya Notify Studio</h1>
-  <p class="sub">Kenyan Multi-Channel Notifications (SMS, WhatsApp, Email, Push) — DPA §37 &amp; CA Quiet Hours Ready</p>
+  <p class="sub"><label for="token">API bearer token</label><input id="token" type="password" autocomplete="off" /></p>
   <div class="grid">
     <div class="card">
       <h3>Send Notification</h3>
@@ -30,46 +30,18 @@
       <label>Category</label>
       <select id="category"><option>transactional</option><option>service</option><option>marketing</option><option>emergency</option></select>
       <label>Message</label><textarea id="body" rows="3">Habari Jane, zamu yako ya huduma imethibitishwa.</textarea>
-      <button onclick="sendMsg()">Dispatch Notification</button>
+      <button id="send">Dispatch Notification</button>
     </div>
     <div class="card">
-      <h3>Phone Normalizer &amp; Live Verification</h3>
+      <h3>Phone Normalizer and Verification</h3>
       <label>Kenyan Mobile Number</label><input id="rawPhone" value="0712 345 678" />
-      <button onclick="normPhone()">Normalize &amp; Carrier Check</button>
-      <button onclick="runVerify()" style="margin-left:8px;">Run Compliance Verify Suite</button>
-      <button onclick="loadAudit()" style="margin-left:8px;">Verify Audit Chain</button>
+      <button id="normalize">Normalize &amp; Carrier Check</button>
+      <button id="verify" style="margin-left:8px;">Run Sandbox Verification</button>
+      <button id="audit" style="margin-left:8px;">Verify Audit Chain</button>
     </div>
   </div>
   <h3>Response Output</h3>
   <pre id="out">Ready.</pre>
-<script>
-const base = window.location.pathname.replace(/\/ui\/.*$/, '').replace(/\/$/, '');
-const out = (v) => document.getElementById('out').textContent = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
-async function call(path, opts) {
-  const res = await fetch(base + path, opts);
-  out(await res.json());
-}
-function sendMsg() {
-  call('/v1/messages', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({
-      tenant_id: document.getElementById('tenant').value,
-      recipient: document.getElementById('recipient').value,
-      channel: document.getElementById('channel').value,
-      category: document.getElementById('category').value,
-      body: document.getElementById('body').value
-    })
-  });
-}
-function normPhone() {
-  call('/v1/phone/normalize', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ phone: document.getElementById('rawPhone').value }) });
-}
-function runVerify() {
-  call('/v1/verify/run', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ tenant_id: document.getElementById('tenant').value }) });
-}
-function loadAudit() {
-  call('/v1/audit/verify?tenant_id=' + encodeURIComponent(document.getElementById('tenant').value));
-}
-</script>
+<script src="studio.js" defer></script>
 </body>
 </html>

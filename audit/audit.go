@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -53,6 +54,16 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	for range 8 {
+		entry, err := l.append(ctx, ev)
+		if !errors.Is(err, store.ErrAuditConflict) {
+			return entry, err
+		}
+	}
+	return nil, store.ErrAuditConflict
+}
+
+func (l *Logger) append(ctx context.Context, ev Event) (*store.AuditEntry, error) {
 	last, err := l.store.LastAudit(ctx, ev.TenantID)
 	if err != nil {
 		return nil, err
@@ -72,7 +83,7 @@ func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error
 		ID:              randID("aud"),
 		TenantID:        ev.TenantID,
 		Timestamp:       time.Now().UTC(),
-		ActorID:         ev.ActorID,
+		ActorID:         redaction.RedactString(ev.ActorID),
 		Action:          ev.Action,
 		ResourceType:    ev.ResourceType,
 		ResourceID:      ev.ResourceID,

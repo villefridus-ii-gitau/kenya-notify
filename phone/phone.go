@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 )
 
 // ErrInvalidKenyanPhone is returned when a phone number cannot be normalized as Kenyan (+2547... or +2541...).
@@ -19,17 +18,22 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 	if trimmed == "" {
 		return "", "", "", fmt.Errorf("%w: empty input", ErrInvalidKenyanPhone)
 	}
-	var digits strings.Builder
+	var digits [12]byte
+	n := 0
 	for _, r := range trimmed {
-		if unicode.IsDigit(r) {
-			digits.WriteRune(r)
+		if r >= '0' && r <= '9' {
+			if n == len(digits) {
+				return "", "", "", fmt.Errorf("%w: too many digits", ErrInvalidKenyanPhone)
+			}
+			digits[n] = byte(r)
+			n++
 		} else if r == '+' || r == ' ' || r == '-' || r == '(' || r == ')' {
 			continue
 		} else {
-			return "", "", "", fmt.Errorf("%w: invalid character %q", ErrInvalidKenyanPhone, r)
+			return "", "", "", fmt.Errorf("%w: expected ASCII digits and phone separators", ErrInvalidKenyanPhone)
 		}
 	}
-	d := digits.String()
+	d := string(digits[:n])
 	switch {
 	case strings.HasPrefix(d, "254") && len(d) == 12:
 		msisdn = d
@@ -38,15 +42,31 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 	case (strings.HasPrefix(d, "7") || strings.HasPrefix(d, "1")) && len(d) == 9:
 		msisdn = "254" + d
 	default:
-		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidKenyanPhone, raw)
+		return "", "", "", fmt.Errorf("%w: expected 9 to 12 digits in a Kenyan format", ErrInvalidKenyanPhone)
 	}
 	sub := msisdn[3:]
 	if sub[0] != '7' && sub[0] != '1' {
-		return "", "", "", fmt.Errorf("%w: expected 07xx or 01xx prefix in %q", ErrInvalidKenyanPhone, raw)
+		return "", "", "", fmt.Errorf("%w: expected 07xx or 01xx prefix", ErrInvalidKenyanPhone)
 	}
 	e164 = "+" + msisdn
 	carrier = ClassifyCarrier(msisdn)
 	return e164, msisdn, carrier, nil
+}
+
+// RecipientForms returns the canonical recipient and its common legacy
+// Kenyan phone formats. Other recipients are matched exactly after trimming.
+func RecipientForms(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	e164, msisdn, _, err := Normalize(raw)
+	if err != nil {
+		return []string{raw}
+	}
+	local := "0" + msisdn[3:]
+	forms := []string{e164, msisdn, local, msisdn[3:]}
+	if raw != e164 && raw != msisdn && raw != local && raw != msisdn[3:] {
+		forms = append(forms, raw)
+	}
+	return forms
 }
 
 // ClassifyCarrier infers the Kenyan mobile network operator from its prefix.
@@ -82,10 +102,7 @@ func ClassifyCarrier(msisdn string) string {
 func Mask(raw string) string {
 	e164, _, _, err := Normalize(raw)
 	if err != nil {
-		if len(raw) <= 4 {
-			return "****"
-		}
-		return raw[:2] + "***" + raw[len(raw)-2:]
+		return "****"
 	}
 	return e164[:7] + "***" + e164[len(e164)-3:]
 }

@@ -21,10 +21,10 @@ import (
 //   - Mailgun: Username ("api") + Password (API key) + Domain
 //   - SMTP relays: SMTPAddr + optional Username/Password
 type EmailServiceConfig struct {
-	APIKey   string
-	Username string
-	Password string
-	From     string
+	APIKey       string
+	Username     string
+	Password     string
+	From         string
 	AccountID    string // Zoho Mail account ID
 	Domain       string // Mailgun sending domain
 	Endpoint     string // full send endpoint override
@@ -67,8 +67,8 @@ func NewGenericEmail(cfg GenericEmailConfig) (*GenericEmail, error) {
 	if strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, configError(cfg.Name, store.ChannelEmail, "endpoint is required")
 	}
-	if !strings.HasPrefix(cfg.Endpoint, "https://") && !strings.HasPrefix(cfg.Endpoint, "http://") {
-		return nil, configError(cfg.Name, store.ChannelEmail, "endpoint must be an absolute http(s) URL")
+	if !validEndpoint(cfg.Endpoint) {
+		return nil, configError(cfg.Name, store.ChannelEmail, "endpoint must use HTTPS or loopback HTTP")
 	}
 	if cfg.Format == "" {
 		p.cfg.Format = PayloadJSON
@@ -82,7 +82,7 @@ func NewGenericEmail(cfg GenericEmailConfig) (*GenericEmail, error) {
 	if len(cfg.FailurePaths) == 0 {
 		p.cfg.FailurePaths = []string{"error", "error.message", "message", "Message", "status.message"}
 	}
-	p.client = &http.Client{Timeout: p.cfg.Timeout}
+	p.client = newHTTPClient(p.cfg.Timeout)
 	return p, nil
 }
 
@@ -136,7 +136,7 @@ func (g *GenericEmail) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 		bodyReader = bytes.NewReader(raw)
 		contentType = "application/json"
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	httpReq, err := newHTTPRequest(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, transportError(g.cfg.Name, store.ChannelEmail, err)
 	}

@@ -15,12 +15,12 @@ import (
 
 // TwilioConfig configures Twilio Programmable SMS.
 type TwilioConfig struct {
-	AccountSID    string
-	AuthToken     string
-	From          string // Twilio phone number or messaging service SID
+	AccountSID     string
+	AuthToken      string
+	From           string // Twilio phone number or messaging service SID
 	StatusCallback string
-	BaseURL       string // default: https://api.twilio.com/2010-04-01/Accounts
-	Timeout       time.Duration
+	BaseURL        string // default: https://api.twilio.com/2010-04-01/Accounts
+	Timeout        time.Duration
 }
 
 // TwilioSMS sends SMS via Twilio's Message resource with HTTP Basic auth.
@@ -47,7 +47,7 @@ func NewTwilioSMS(cfg TwilioConfig) (*TwilioSMS, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &TwilioSMS{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}, nil
+	return &TwilioSMS{cfg: cfg, client: newHTTPClient(cfg.Timeout)}, nil
 }
 
 func (t *TwilioSMS) Name() string           { return "twilio" }
@@ -67,7 +67,7 @@ func (t *TwilioSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchRes
 		form.Set("StatusCallback", t.cfg.StatusCallback)
 	}
 	endpoint := fmt.Sprintf("%s/%s/Messages.json", strings.TrimRight(t.cfg.BaseURL, "/"), url.PathEscape(t.cfg.AccountSID))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	httpReq, err := newHTTPRequest(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, transportError(t.Name(), store.ChannelSMS, err)
 	}

@@ -15,21 +15,37 @@ export const PREDEFINED_ROUTES = {
 
 export function normalizeKenyanPhone(raw: string): string {
   const digits = raw.trim().replace(/[\s+\-()]/g, '');
-  if (!/^\d+$/.test(digits)) throw new Error(`Invalid Kenyan phone: ${raw}`);
+  if (!/^\d+$/.test(digits)) throw new Error('Invalid Kenyan phone number');
   let msisdn = '';
   if (digits.startsWith('254') && digits.length === 12) msisdn = digits;
   else if (digits.startsWith('0') && digits.length === 10) msisdn = '254' + digits.slice(1);
   else if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) msisdn = '254' + digits;
-  else throw new Error(`Invalid Kenyan phone: ${raw}`);
-  if (msisdn[3] !== '7' && msisdn[3] !== '1') throw new Error(`Expected 07xx/01xx in ${raw}`);
+  else throw new Error('Invalid Kenyan phone number');
+  if (msisdn[3] !== '7' && msisdn[3] !== '1') throw new Error('Expected a 07xx or 01xx prefix');
   return '+' + msisdn;
+}
+
+export interface ClientOptions {
+  apiToken?: string;
+  timeoutMs?: number;
 }
 
 export class KenyaNotifyClient {
   private readonly baseUrl: string;
+  private readonly apiToken: string;
+  private readonly timeoutMs: number;
 
-  constructor(baseUrl: string = 'http://localhost:8092') {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+  constructor(baseUrl: string = 'http://localhost:8092', options: ClientOptions = {}) {
+    const url = new URL(baseUrl);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error('baseUrl must be an HTTP(S) URL without credentials, query, or fragment');
+    }
+    this.baseUrl = url.href.replace(/\/+$/, '');
+    this.apiToken = options.apiToken?.trim() ?? '';
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+    if (!Number.isInteger(this.timeoutMs) || this.timeoutMs <= 0 || this.timeoutMs > 2_147_483_647) {
+      throw new Error('timeoutMs must be a positive 32-bit integer');
+    }
   }
 
   async health(): Promise<Record<string, unknown>> {
@@ -62,14 +78,21 @@ export class KenyaNotifyClient {
   }
 
   private async request<T>(method: string, path: string, payload?: unknown): Promise<T> {
+    const headers = new Headers({ Accept: 'application/json' });
+    if (payload !== undefined) headers.set('Content-Type', 'application/json');
+    if (this.apiToken) headers.set('Authorization', `Bearer ${this.apiToken}`);
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers,
       body: payload === undefined ? undefined : JSON.stringify(payload),
+      redirect: 'error',
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
-    const text = await res.text();
-    const parsed = text ? JSON.parse(text) : {};
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${parsed.error || text}`);
-    return parsed as T;
+    if (!res.ok) {
+      const error = await res.json().catch(() => undefined);
+      const detail = typeof error?.error === 'string' ? `: ${error.error}` : '';
+      throw new Error(`HTTP ${res.status}${detail}`);
+    }
+    return await res.json() as T;
   }
 }

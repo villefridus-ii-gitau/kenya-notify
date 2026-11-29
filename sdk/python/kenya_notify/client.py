@@ -29,8 +29,8 @@ _SENSITIVE_KEYS = {"otp", "pin", "password", "token", "secret", "api_key", "nati
 def normalize_kenyan_phone(raw: str) -> str:
     """Normalize 07xx/01xx/2547xx/7xx into +254XXXXXXXXX."""
     digits = re.sub(r"[\s+\-()]", "", raw.strip())
-    if not digits.isdigit():
-        raise ValueError(f"invalid Kenyan phone number: {raw!r}")
+    if not digits.isascii() or not digits.isdigit():
+        raise ValueError("invalid Kenyan phone number")
     if digits.startswith("254") and len(digits) == 12:
         msisdn = digits
     elif digits.startswith("0") and len(digits) == 10:
@@ -38,9 +38,9 @@ def normalize_kenyan_phone(raw: str) -> str:
     elif (digits.startswith("7") or digits.startswith("1")) and len(digits) == 9:
         msisdn = "254" + digits
     else:
-        raise ValueError(f"invalid Kenyan phone number: {raw!r}")
+        raise ValueError("invalid Kenyan phone number")
     if msisdn[3] not in ("7", "1"):
-        raise ValueError(f"expected 07xx or 01xx prefix in {raw!r}")
+        raise ValueError("expected a 07xx or 01xx prefix")
     return "+" + msisdn
 
 
@@ -57,9 +57,25 @@ def redact_kenya_pii(payload: Any) -> Any:
     return payload
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class KenyaNotifyClient:
-    def __init__(self, base_url: str = "http://localhost:8092") -> None:
+    def __init__(
+        self, base_url: str = "http://localhost:8092", *,
+        api_token: Optional[str] = None, timeout: float = 15,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
+        url = urllib.parse.urlsplit(self.base_url)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.query or url.fragment:
+            raise ValueError("base_url must be an HTTP(S) URL without credentials, query, or fragment")
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        self._token = (api_token or "").strip()
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirect())
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", PREDEFINED_ROUTES["system.health"])
@@ -99,10 +115,13 @@ class KenyaNotifyClient:
 
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
         req = urllib.request.Request(
-            f"{self.base_url}{path}", data=data,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            method=method,
+            f"{self.base_url}{path}", data=data, headers=headers, method=method,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with self._opener.open(req, timeout=self._timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))

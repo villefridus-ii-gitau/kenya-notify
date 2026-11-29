@@ -1,12 +1,17 @@
 package provider
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
+	"time"
 )
 
 // MaxResponseBytes bounds the amount of data read from an upstream provider
@@ -21,26 +26,48 @@ func VerifySharedSecret(secret string, body []byte, header string) bool {
 	if secret == "" {
 		return false
 	}
-	hexSig := strings.TrimSpace(header)
-	if i := strings.IndexByte(hexSig, ','); i >= 0 { // tolerate comma-separated sigs
-		for _, part := range strings.Split(hexSig, ",") {
-			if VerifySharedSecret(secret, body, part) {
-				return true
-			}
-		}
-		return false
-	}
-	hexSig = strings.TrimPrefix(hexSig, "sha256=")
-	if hexSig == "" {
-		return false
-	}
-	got, err := hex.DecodeString(hexSig)
-	if err != nil {
-		return false
-	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(body)
-	return hmac.Equal(got, mac.Sum(nil))
+	want := mac.Sum(nil)
+	for part := range strings.SplitSeq(header, ",") {
+		sig := strings.TrimPrefix(strings.TrimSpace(part), "sha256=")
+		if len(sig) != hex.EncodedLen(sha256.Size) {
+			continue
+		}
+		var got [sha256.Size]byte
+		if _, err := hex.Decode(got[:], []byte(sig)); err == nil && hmac.Equal(got[:], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func validEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	addr, _ := netip.ParseAddr(u.Hostname())
+	return u.Scheme == "http" && (addr.Unmap().IsLoopback() || strings.EqualFold(u.Hostname(), "localhost"))
+}
+
+func newHTTPRequest(ctx context.Context, method, endpoint string, body io.Reader) (*http.Request, error) {
+	if !validEndpoint(endpoint) {
+		return nil, fmt.Errorf("provider endpoint must use HTTPS or loopback HTTP and have no URL credentials")
+	}
+	return http.NewRequestWithContext(ctx, method, endpoint, body)
 }
 
 // SignSharedSecret computes a "sha256=<hex>" HMAC-SHA256 signature.
@@ -61,11 +88,4 @@ func readResponse(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("upstream response exceeds %d bytes", MaxResponseBytes)
 	}
 	return raw, nil
-}
-
-// safeHTTPError builds a provider error without echoing raw upstream bodies,
-// which may contain recipient PII or credentials. Output is redacted, collapsed
-// to one line and truncated.
-func safeHTTPError(name string, status int, body []byte) error {
-	return fmt.Errorf("%s HTTP %d: %s", name, status, safeHTTPMessage(body))
 }

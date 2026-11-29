@@ -39,7 +39,7 @@ func Redact(s string) string { return kn.Redact(s) }
 // IsStop checks English/Swahili opt-out keywords.
 func IsStop(text string) (bool, string) { return kn.IsStop(text) }
 
-// InQuietHours reports CA promotional quiet hours (21:00–07:00 EAT).
+// InQuietHours reports whether t is outside the 07:00–19:00 EAT marketing window.
 func InQuietHours(t time.Time) bool { return kn.InQuietHours(t) }
 
 // NextWindow returns the next permissible 07:00 EAT send window.
@@ -61,19 +61,22 @@ func SendMessage(ctx context.Context, o SendOptions) (*kn.Message, error) {
 
 // WithSQL, WithSharedDB and other options are re-exported for convenience.
 var (
-	WithSQL            = kn.WithSQL
-	WithSharedDB       = func(db *stdsql.DB) Option { return kn.WithSharedDB(db) }
-	WithStore          = func(st store.Store) Option { return kn.WithStore(st) }
-	WithProvider       = func(p provider.Provider) Option { return kn.WithProvider(p) }
-	WithProviders      = func(ps ...provider.Provider) Option { return kn.WithProviders(ps...) }
-	WithRateLimit      = kn.WithRateLimit
-	WithClock          = kn.WithClock
-	WithTemplates      = kn.WithTemplates
-	WithTablePrefix    = kn.WithTablePrefix
-	WithSchema         = kn.WithSchema
-	WithAuditDB        = kn.WithAuditDB
-	WithWebhookSecrets = kn.WithWebhookSecrets
-	WithMaxBodyBytes   = kn.WithMaxBodyBytes
+	WithSQL                   = kn.WithSQL
+	WithSharedDB              = func(db *stdsql.DB) Option { return kn.WithSharedDB(db) }
+	WithStore                 = func(st store.Store) Option { return kn.WithStore(st) }
+	WithProvider              = func(p provider.Provider) Option { return kn.WithProvider(p) }
+	WithProviders             = func(ps ...provider.Provider) Option { return kn.WithProviders(ps...) }
+	WithRateLimit             = kn.WithRateLimit
+	WithClock                 = kn.WithClock
+	WithTemplates             = kn.WithTemplates
+	WithTablePrefix           = kn.WithTablePrefix
+	WithSchema                = kn.WithSchema
+	WithAuditDB               = kn.WithAuditDB
+	WithWebhookSecrets        = kn.WithWebhookSecrets
+	WithHTTPBearerToken       = kn.WithHTTPBearerToken
+	WithTrustedHTTPMiddleware = kn.WithTrustedHTTPMiddleware
+	WithoutAutoMigrate        = kn.WithoutAutoMigrate
+	WithMaxBodyBytes          = kn.WithMaxBodyBytes
 )
 
 // Handler returns the HTTP API handler of the process-wide default client.

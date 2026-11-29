@@ -5,11 +5,11 @@ package templates
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"text/template"
 	"time"
-	"unicode/utf8"
 
 	"github.com/kenya-notify/kenya-notify/internal/id"
 	"github.com/kenya-notify/kenya-notify/store"
@@ -38,6 +38,9 @@ func (r *Registry) Upsert(ctx context.Context, tpl *store.Template) (*store.Temp
 	}
 	if tpl.Category == "" {
 		tpl.Category = store.CategoryTransactional
+	}
+	if !tpl.Category.Valid() {
+		return nil, fmt.Errorf("unknown template category")
 	}
 	tpl.Code = strings.TrimSpace(tpl.Code)
 	tpl.UpdatedAt = time.Now().UTC()
@@ -97,30 +100,53 @@ func execTmpl(name, src string, vars map[string]any) (string, error) {
 
 // CalculateSMSSegments computes GSM-7 (160/153) vs UCS-2 (70/67) segment count and estimated KES cost (~KES 0.80/segment).
 func CalculateSMSSegments(text string) (segments int, encoding string, estimatedCostKES float64) {
+	const gsmBasic = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+	const gsmExtended = "\f^{}\\[~]|€"
 	isGSM7 := true
+	septets, units := 0, 0
+	gsmParts, unicodeParts := 1, 1
+	gsmUsed, unicodeUsed := 0, 0
 	for _, r := range text {
-		if r > 127 {
-			isGSM7 = false
-			break
+		unicodeWidth := 1
+		if r > 0xFFFF {
+			unicodeWidth = 2
 		}
-	}
-	runes := utf8.RuneCountInString(text)
-	if runes == 0 {
-		return 1, "GSM-7", 0.80
+		units += unicodeWidth
+		if unicodeUsed+unicodeWidth > 67 {
+			unicodeParts++
+			unicodeUsed = 0
+		}
+		unicodeUsed += unicodeWidth
+
+		gsmWidth := 1
+		switch {
+		case strings.ContainsRune(gsmBasic, r):
+		case strings.ContainsRune(gsmExtended, r):
+			gsmWidth = 2
+		default:
+			isGSM7 = false
+			continue
+		}
+		septets += gsmWidth
+		if gsmUsed+gsmWidth > 153 {
+			gsmParts++
+			gsmUsed = 0
+		}
+		gsmUsed += gsmWidth
 	}
 	if isGSM7 {
 		encoding = "GSM-7"
-		if runes <= 160 {
+		if septets <= 160 {
 			segments = 1
 		} else {
-			segments = (runes + 152) / 153
+			segments = gsmParts
 		}
 	} else {
 		encoding = "UCS-2"
-		if runes <= 70 {
+		if units <= 70 {
 			segments = 1
 		} else {
-			segments = (runes + 66) / 67
+			segments = unicodeParts
 		}
 	}
 	return segments, encoding, float64(segments) * 0.80
@@ -181,6 +207,11 @@ func (r *Registry) SeedDefaults(ctx context.Context, tenantID string) error {
 		},
 	}
 	for _, tpl := range defaults {
+		if _, err := r.store.GetTemplate(ctx, tenantID, tpl.Code); err == nil {
+			continue
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 		if _, err := r.Upsert(ctx, tpl); err != nil {
 			return err
 		}

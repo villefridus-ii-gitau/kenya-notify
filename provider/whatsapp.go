@@ -19,7 +19,7 @@ type WhatsAppConfig struct {
 	PhoneNumberID string
 	AccessToken   string
 	AppSecret     string
-	BaseURL       string // Default: https://graph.facebook.com/v19.0
+	BaseURL       string // Default: https://graph.facebook.com/v26.0
 	Timeout       time.Duration
 }
 
@@ -27,17 +27,17 @@ type WhatsAppConfig struct {
 // for the first message to a customer (outside the 24-hour service window).
 type WhatsAppTemplate struct {
 	Name       string
-	Language   string              // default: en
-	Components []map[string]any    // optional header/button components
-	Parameters []string            // ordered body placeholders {{1}}, {{2}}, ...
+	Language   string           // default: en
+	Components []map[string]any // optional header/button components
+	Parameters []string         // ordered body placeholders {{1}}, {{2}}, ...
 }
 
 // WhatsAppSendOptions selects the native Meta message type.
 type WhatsAppSendOptions struct {
-	Template    *WhatsAppTemplate
-	Buttons     []string // up to 3 quick-reply buttons (24-hour window only)
-	PreviewURL  bool
-	ReplyToWID  string
+	Template   *WhatsAppTemplate
+	Buttons    []string // up to 3 quick-reply buttons (24-hour window only)
+	PreviewURL bool
+	ReplyToWID string
 }
 
 // WhatsAppCloud sends WhatsApp messages via Meta's native Cloud API and
@@ -54,12 +54,12 @@ func NewWhatsAppCloud(cfg WhatsAppConfig) *WhatsAppCloud {
 	cfg.PhoneNumberID = strings.TrimSpace(cfg.PhoneNumberID)
 	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	if cfg.BaseURL == "" {
-		cfg.BaseURL = "https://graph.facebook.com/v19.0"
+		cfg.BaseURL = "https://graph.facebook.com/v26.0"
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &WhatsAppCloud{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+	return &WhatsAppCloud{cfg: cfg, client: newHTTPClient(cfg.Timeout)}
 }
 
 // NewWhatsAppCloudValidated returns a provider only when Meta credentials are set.
@@ -79,8 +79,8 @@ func (w *WhatsAppCloud) validate() error {
 	if strings.TrimSpace(w.cfg.AccessToken) == "" {
 		issues = append(issues, "AccessToken (Meta API key) is required")
 	}
-	if !strings.HasPrefix(w.cfg.BaseURL, "https://") && !strings.HasPrefix(w.cfg.BaseURL, "http://") {
-		issues = append(issues, "BaseURL must be an absolute http(s) URL")
+	if !validEndpoint(w.cfg.BaseURL) {
+		issues = append(issues, "BaseURL must use HTTPS or loopback HTTP")
 	}
 	if len(issues) > 0 {
 		return configError(w.Name(), store.ChannelWhatsApp, strings.Join(issues, "; "))
@@ -147,8 +147,8 @@ func (w *WhatsAppCloud) SendWithOptions(ctx context.Context, req DispatchRequest
 		}
 		payload["type"] = "interactive"
 		payload["interactive"] = map[string]any{
-			"type": "button",
-			"body": map[string]any{"text": req.Body},
+			"type":   "button",
+			"body":   map[string]any{"text": req.Body},
 			"action": map[string]any{"buttons": buttons},
 		}
 
@@ -166,7 +166,7 @@ func (w *WhatsAppCloud) SendWithOptions(ctx context.Context, req DispatchRequest
 		return nil, configError(w.Name(), store.ChannelWhatsApp, "could not encode WhatsApp payload")
 	}
 	endpoint := fmt.Sprintf("%s/%s/messages", strings.TrimRight(w.cfg.BaseURL, "/"), w.cfg.PhoneNumberID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	httpReq, err := newHTTPRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return nil, transportError(w.Name(), store.ChannelWhatsApp, err)
 	}
@@ -251,6 +251,14 @@ func ParseWhatsAppWebhook(raw []byte) ([]*DeliveryReport, error) {
 						Text      struct {
 							Body string `json:"body"`
 						} `json:"text"`
+						Button struct {
+							Text string `json:"text"`
+						} `json:"button"`
+						Interactive struct {
+							ButtonReply struct {
+								Title string `json:"title"`
+							} `json:"button_reply"`
+						} `json:"interactive"`
 					} `json:"messages"`
 					Statuses []struct {
 						ID          string `json:"id"`
@@ -290,19 +298,22 @@ func ParseWhatsAppWebhook(raw []byte) ([]*DeliveryReport, error) {
 					Provider: w_name(), ProviderMessageID: s.ID, Status: st,
 					Recipient: s.RecipientID, FailureReason: reason, OccurredAt: parseMetaTime(s.Timestamp, now),
 					Raw: map[string]any{
-						"phone_number_id": val.Metadata.PhoneNumberID,
+						"phone_number_id":      val.Metadata.PhoneNumberID,
 						"display_phone_number": val.Metadata.DisplayName,
-						"status": s.Status,
+						"status":               s.Status,
 					},
 				})
 			}
 			for _, m := range val.Messages {
 				text := m.Text.Body
-				if strings.EqualFold(m.Type, "text") && text == "" {
-					text = ""
+				switch m.Type {
+				case "button":
+					text = m.Button.Text
+				case "interactive":
+					text = m.Interactive.ButtonReply.Title
 				}
 				reports = append(reports, &DeliveryReport{
-					Provider: w_name(), ProviderMessageID: m.ID, Status: store.StatusDelivered,
+					Provider: w_name(), ProviderMessageID: m.ID,
 					Recipient: m.From, InboundText: text, OccurredAt: parseMetaTime(m.Timestamp, now),
 					Raw: map[string]any{
 						"phone_number_id": val.Metadata.PhoneNumberID,
@@ -356,15 +367,15 @@ func ResolveWhatsAppPhoneNumberID(ctx context.Context, accessToken, baseURL stri
 		return "", configError("whatsapp_cloud", store.ChannelWhatsApp, "AccessToken (Meta API key) is required")
 	}
 	if baseURL == "" {
-		baseURL = "https://graph.facebook.com/v19.0"
+		baseURL = "https://graph.facebook.com/v26.0"
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/me/phone_numbers?fields=id,verified_name"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	httpReq, err := newHTTPRequest(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", transportError("whatsapp_cloud", store.ChannelWhatsApp, err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := newHTTPClient(15 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", transportError("whatsapp_cloud", store.ChannelWhatsApp, err)

@@ -76,10 +76,13 @@ func (e *Error) Unwrap() error {
 // IsRetryable reports whether a provider failure is likely transient.
 func IsRetryable(err error) bool {
 	var pe *Error
-	if errors.As(err, &pe) {
+	if errors.As(err, &pe) && pe != nil {
 		return pe.Retryable
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var ne net.Error
@@ -92,7 +95,7 @@ func IsRetryable(err error) bool {
 // CodeOf returns the ErrorCode for err, or ErrUnknown for plain errors.
 func CodeOf(err error) ErrorCode {
 	var pe *Error
-	if errors.As(err, &pe) && pe.Code != "" {
+	if errors.As(err, &pe) && pe != nil && pe.Code != "" {
 		return pe.Code
 	}
 	return ErrUnknown
@@ -133,15 +136,18 @@ func statusErrorCode(status int) (ErrorCode, bool) {
 // transportError classifies network-level failures (timeouts, DNS, dial errors).
 func transportError(name string, ch store.Channel, err error) *Error {
 	code, retry := ErrUnavailable, true
+	message := "provider connection failed"
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		code = ErrTimeout
+		message = "provider connection timed out"
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		code, retry = ErrTimeout, false
+		message = "provider request ended before a response was received"
 	}
 	return &Error{
-		Provider: name, Channel: ch, Code: code, Message: redaction.RedactString(err.Error()),
+		Provider: name, Channel: ch, Code: code, Message: message,
 		Retryable: retry, Cause: err,
 	}
 }

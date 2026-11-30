@@ -7,7 +7,9 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kenya-notify/kenya-notify/audit"
@@ -72,14 +74,46 @@ type NotifyHub struct {
 	WebhookMaxBodyBytes int64
 	HTTPBearerToken     string
 	TrustHTTPMiddleware bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // New initializes NotifyHub with shared DB, dedicated DB, SplitStore, or in-memory persistence.
 func New(cfg Config) (*NotifyHub, error) {
+	return NewContext(context.Background(), cfg)
+}
+
+// NewContext initializes a hub, using ctx for database connections, migrations
+// and template seeding. The startup context is released when setup finishes.
+func NewContext(ctx context.Context, cfg Config) (*NotifyHub, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startup, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := startup.Err(); err != nil {
+		return nil, err
+	}
 	if cfg.AuditDBDialect != "" && strings.TrimSpace(cfg.AuditDBDSN) == "" {
 		return nil, fmt.Errorf("audit database DSN is required")
 	}
+	for i, p := range cfg.Providers {
+		if isNil(p) {
+			return nil, fmt.Errorf("provider %d is nil", i+1)
+		}
+		if !p.Channel().Valid() {
+			return nil, fmt.Errorf("provider %d has an unsupported channel", i+1)
+		}
+	}
 	st := cfg.Store
+	if st != nil && isNil(st) {
+		return nil, fmt.Errorf("custom store is nil")
+	}
+	if (st != nil && cfg.SharedSQLDB != nil) ||
+		(cfg.DSN != "" && (st != nil || cfg.SharedSQLDB != nil)) {
+		return nil, fmt.Errorf("configure one notification store: custom store, shared SQL database, or SQL DSN")
+	}
 	if st == nil {
 		switch {
 		case cfg.SharedSQLDB != nil:
@@ -94,7 +128,7 @@ func New(cfg Config) (*NotifyHub, error) {
 			if strings.TrimSpace(cfg.DSN) == "" {
 				return nil, fmt.Errorf("notification database DSN is required")
 			}
-			s, err := sqlstore.Open(cfg.Dialect, cfg.DSN, sqlstore.Options{
+			s, err := sqlstore.OpenContext(startup, cfg.Dialect, cfg.DSN, sqlstore.Options{
 				TablePrefix: cfg.TablePrefix, SchemaName: cfg.SchemaName,
 			})
 			if err != nil {
@@ -111,7 +145,7 @@ func New(cfg Config) (*NotifyHub, error) {
 		if audDialect == "" {
 			audDialect = cfg.Dialect
 		}
-		audStore, err := sqlstore.Open(audDialect, cfg.AuditDBDSN, sqlstore.Options{TablePrefix: "audit_"})
+		audStore, err := sqlstore.OpenContext(startup, audDialect, cfg.AuditDBDSN, sqlstore.Options{TablePrefix: "audit_"})
 		if err != nil {
 			_ = st.Close()
 			return nil, err
@@ -119,8 +153,6 @@ func New(cfg Config) (*NotifyHub, error) {
 		st = &store.SplitStore{Primary: st, Audit: audStore}
 	}
 
-	startup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
 	if cfg.AutoMigrate {
 		if err := st.Migrate(startup); err != nil {
 			_ = st.Close()
@@ -156,6 +188,10 @@ func New(cfg Config) (*NotifyHub, error) {
 			return nil, err
 		}
 	}
+	if err := startup.Err(); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
 
 	return &NotifyHub{
 		Store: st, Audit: aud, Guard: guard, Templates: tpl, Engine: eng, Mocks: mocks,
@@ -164,10 +200,29 @@ func New(cfg Config) (*NotifyHub, error) {
 	}, nil
 }
 
-// Close releases managed SQL/NoSQL store connections (shared host *sql.DB is never closed).
-func (h *NotifyHub) Close() error {
-	if h.Store != nil {
-		return h.Store.Close()
+// isNil also checks typed nil values passed as interface implementations.
+func isNil(v any) bool {
+	if v == nil {
+		return true
 	}
-	return nil
+	value := reflect.ValueOf(v)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+// Close releases the managed store once. The caller retains its shared *sql.DB.
+func (h *NotifyHub) Close() error {
+	if h == nil {
+		return nil
+	}
+	h.closeOnce.Do(func() {
+		if h.Store != nil {
+			h.closeErr = h.Store.Close()
+		}
+	})
+	return h.closeErr
 }

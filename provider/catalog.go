@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -110,10 +111,8 @@ var catalog = []CatalogEntry{
 // Catalog returns a sorted copy of all selectable providers.
 func Catalog() []CatalogEntry {
 	out := make([]CatalogEntry, len(catalog))
-	copy(out, catalog)
-	for i := range out {
-		out[i].Requires = append([]string(nil), out[i].Requires...)
-		out[i].Allows = append([]string(nil), out[i].Allows...)
+	for i, entry := range catalog {
+		out[i] = cloneCatalogEntry(entry)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Channel != out[j].Channel {
@@ -122,6 +121,12 @@ func Catalog() []CatalogEntry {
 		return out[i].Name < out[j].Name
 	})
 	return out
+}
+
+func cloneCatalogEntry(entry CatalogEntry) CatalogEntry {
+	entry.Requires = slices.Clone(entry.Requires)
+	entry.Allows = slices.Clone(entry.Allows)
+	return entry
 }
 
 // CatalogChannel filters the catalog by channel ("sms", "email", "whatsapp").
@@ -141,7 +146,7 @@ func LookupCatalog(name string) (CatalogEntry, bool) {
 	n := NormalizeProviderName(name)
 	for _, e := range catalog {
 		if NormalizeProviderName(e.Name) == n {
-			return e, true
+			return cloneCatalogEntry(e), true
 		}
 	}
 	return CatalogEntry{}, false

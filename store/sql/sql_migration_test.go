@@ -117,3 +117,10 @@ func TestSharedDBDialectAutoDetection(t *testing.T) {
 		t.Fatalf("caller DB was closed: %v", err)
 	}
 }
+
+func TestInvalidDSNDoesNotAppearInConnectionError(t *testing.T) {
+	_, err := sqlstore.OpenContext(context.Background(), "postgres", "postgres://user:fixture-password@[broken", sqlstore.Options{})
+	if err == nil || strings.Contains(err.Error(), "fixture-password") {
+		t.Fatalf("expected an error with no DSN credentials, got %v", err)
+	}
+}

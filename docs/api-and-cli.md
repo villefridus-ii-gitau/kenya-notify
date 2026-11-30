@@ -81,6 +81,9 @@ The response is the saved message, including `id`, `status` and `provider`.
 Use the same bearer header for the following administrative requests on a
 token-protected service.
 
+Supply `idempotency_key` to replay the same send within one tenant. A
+different normalized request with a key already in use returns HTTP 409.
+
 Other common calls:
 
 ```bash

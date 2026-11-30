@@ -2,6 +2,7 @@
 package sdk
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/kenya-notify/kenya-notify/api"
@@ -44,6 +45,11 @@ var (
 
 // NewHub initializes a Kenya Notify hub backed by shared DB, dedicated DB, SplitStore, or memory.
 func NewHub(cfg Config) (*Hub, error) { return notify.New(cfg) }
+
+// NewHubContext initializes a Kenya Notify hub using ctx for setup.
+func NewHubContext(ctx context.Context, cfg Config) (*Hub, error) {
+	return notify.NewContext(ctx, cfg)
+}
 
 // Mount attaches Kenya Notify endpoints onto a host *http.ServeMux.
 func Mount(mux *http.ServeMux, h *Hub, opts MountOptions) (*api.Server, error) {

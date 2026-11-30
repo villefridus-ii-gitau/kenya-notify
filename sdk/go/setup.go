@@ -21,8 +21,18 @@ type (
 // NewSetup builds a client from Meta credentials + chosen SMS/email providers.
 func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) { return kn.NewSetup(cfg, opts...) }
 
+// NewSetupContext validates and initializes live transports using ctx for setup.
+func NewSetupContext(ctx context.Context, cfg SetupConfig, opts ...Option) (*Client, error) {
+	return kn.NewSetupContext(ctx, cfg, opts...)
+}
+
 // QuickStart wires WhatsApp + chosen SMS/email transports in one call.
 func QuickStart(cfg QuickConfig, opts ...Option) (*Client, error) { return kn.QuickStart(cfg, opts...) }
+
+// QuickStartContext wires the configured transports using ctx for setup.
+func QuickStartContext(ctx context.Context, cfg QuickConfig, opts ...Option) (*Client, error) {
+	return kn.QuickStartContext(ctx, cfg, opts...)
+}
 
 // AvailableProviders lists every selectable provider and its credentials.
 func AvailableProviders() []provider.CatalogEntry { return kn.AvailableProviders() }

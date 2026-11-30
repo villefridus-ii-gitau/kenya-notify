@@ -20,6 +20,9 @@ type Registry struct {
 	store store.Store
 }
 
+// ErrInvalidTemplate marks a template that failed input validation.
+var ErrInvalidTemplate = errors.New("invalid template")
+
 // NewRegistry constructs a template registry backed by st.
 func NewRegistry(st store.Store) *Registry {
 	return &Registry{store: st}
@@ -28,10 +31,10 @@ func NewRegistry(st store.Store) *Registry {
 // Upsert creates or updates a multilingual template.
 func (r *Registry) Upsert(ctx context.Context, tpl *store.Template) (*store.Template, error) {
 	if tpl == nil || tpl.TenantID == "" || strings.TrimSpace(tpl.Code) == "" {
-		return nil, fmt.Errorf("tenant_id and template code are required")
+		return nil, fmt.Errorf("%w: tenant_id and template code are required", ErrInvalidTemplate)
 	}
 	if len(tpl.Bodies) == 0 {
-		return nil, fmt.Errorf("at least one locale body (e.g. 'en' or 'sw') is required")
+		return nil, fmt.Errorf("%w: at least one locale body (e.g. 'en' or 'sw') is required", ErrInvalidTemplate)
 	}
 	if tpl.ID == "" {
 		tpl.ID = id.New("tpl")
@@ -40,7 +43,7 @@ func (r *Registry) Upsert(ctx context.Context, tpl *store.Template) (*store.Temp
 		tpl.Category = store.CategoryTransactional
 	}
 	if !tpl.Category.Valid() {
-		return nil, fmt.Errorf("unknown template category")
+		return nil, fmt.Errorf("%w: unknown template category", ErrInvalidTemplate)
 	}
 	tpl.Code = strings.TrimSpace(tpl.Code)
 	tpl.UpdatedAt = time.Now().UTC()

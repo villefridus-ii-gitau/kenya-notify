@@ -1,7 +1,9 @@
 package kenyanotify
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -51,8 +53,9 @@ func (e *SetupError) Error() string {
 	if e == nil || len(e.Issues) == 0 {
 		return "kenyanotify: invalid setup"
 	}
-	sort.Strings(e.Issues)
-	return "kenyanotify setup: " + strings.Join(e.Issues, "; ")
+	issues := slices.Clone(e.Issues)
+	sort.Strings(issues)
+	return "kenyanotify setup: " + strings.Join(issues, "; ")
 }
 
 // Unwrap is intentionally nil: SetupError is a value-level validation report.
@@ -63,6 +66,15 @@ func (e *SetupError) Unwrap() error { return nil }
 // constructed, so misconfiguration fails fast with a complete error report.
 // Additional functional options (SQL, templates, rate limits) are applied last.
 func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
+	return NewSetupContext(context.Background(), cfg, opts...)
+}
+
+// NewSetupContext validates live provider configuration and uses ctx for setup.
+func NewSetupContext(ctx context.Context, cfg SetupConfig, opts ...Option) (*Client, error) {
+	ctx = safeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var issues []string
 	var providers []provider.Provider
 
@@ -81,7 +93,7 @@ func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
 	}
 
 	if cfg.SMS != nil {
-		p, err := buildProvider(*cfg.SMS)
+		p, err := buildProvider(*cfg.SMS, ChannelSMS)
 		if err != nil {
 			issues = append(issues, "sms[0]: "+err.Error())
 		} else {
@@ -89,7 +101,7 @@ func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
 		}
 	}
 	for i, ps := range cfg.SMSFallbacks {
-		p, err := buildProvider(ps)
+		p, err := buildProvider(ps, ChannelSMS)
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("sms[%d]: %s", i+1, err.Error()))
 			continue
@@ -98,7 +110,7 @@ func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
 	}
 
 	if cfg.Email != nil {
-		p, err := buildProvider(*cfg.Email)
+		p, err := buildProvider(*cfg.Email, ChannelEmail)
 		if err != nil {
 			issues = append(issues, "email[0]: "+err.Error())
 		} else {
@@ -106,7 +118,7 @@ func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
 		}
 	}
 	for i, ps := range cfg.EmailFallbacks {
-		p, err := buildProvider(ps)
+		p, err := buildProvider(ps, ChannelEmail)
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("email[%d]: %s", i+1, err.Error()))
 			continue
@@ -132,7 +144,7 @@ func NewSetup(cfg SetupConfig, opts ...Option) (*Client, error) {
 	}
 	setupOpts := []Option{WithProviders(providers...), WithWebhookSecrets(secrets)}
 	setupOpts = append(setupOpts, opts...)
-	return New(setupOpts...)
+	return NewContext(ctx, setupOpts...)
 }
 
 // QuickConfig is the shortest path to a configured client: supply the Meta
@@ -151,17 +163,22 @@ type QuickConfig struct {
 
 // QuickStart wires WhatsApp + the chosen SMS/email transports in one call.
 func QuickStart(cfg QuickConfig, opts ...Option) (*Client, error) {
+	return QuickStartContext(context.Background(), cfg, opts...)
+}
+
+// QuickStartContext wires the chosen transports with a context for setup.
+func QuickStartContext(ctx context.Context, cfg QuickConfig, opts ...Option) (*Client, error) {
 	setup := SetupConfig{}
-	if cfg.MetaAPIKey != "" || cfg.PhoneNumberID != "" {
+	if cfg.MetaAPIKey != "" || cfg.PhoneNumberID != "" || cfg.MetaBaseURL != "" {
 		setup.WhatsApp = &WhatsAppSetup{AccessToken: cfg.MetaAPIKey, PhoneNumberID: cfg.PhoneNumberID, BaseURL: cfg.MetaBaseURL}
 	}
-	if cfg.SMSProvider != "" {
+	if cfg.SMSProvider != "" || len(cfg.SMSCredentials) > 0 {
 		setup.SMS = &ProviderSetup{Name: cfg.SMSProvider, Credentials: cfg.SMSCredentials}
 	}
-	if cfg.EmailProvider != "" {
+	if cfg.EmailProvider != "" || len(cfg.EmailCredentials) > 0 {
 		setup.Email = &ProviderSetup{Name: cfg.EmailProvider, Credentials: cfg.EmailCredentials}
 	}
-	return NewSetup(setup, opts...)
+	return NewSetupContext(ctx, setup, opts...)
 }
 
 // AvailableProviders lists every selectable provider name, channel and the
@@ -169,20 +186,27 @@ func QuickStart(cfg QuickConfig, opts ...Option) (*Client, error) {
 func AvailableProviders() []provider.CatalogEntry { return provider.Catalog() }
 
 // buildProvider constructs one Provider from a name + credential map.
-func buildProvider(ps ProviderSetup) (provider.Provider, error) {
+func buildProvider(ps ProviderSetup, channel Channel) (provider.Provider, error) {
 	rawName := strings.TrimSpace(ps.Name)
 	if rawName == "" {
 		return nil, fmt.Errorf("provider name is required")
 	}
-	name := provider.CanonicalName(rawName)
-	if _, ok := provider.LookupCatalog(rawName); !ok {
+	entry, ok := provider.LookupCatalog(rawName)
+	if !ok {
 		if hint := provider.SuggestProviderName(rawName); hint != "" {
 			return nil, fmt.Errorf("unknown provider %q; did you mean %q?", rawName, hint)
 		}
 		return nil, fmt.Errorf("unknown provider %q (call AvailableProviders() for the list)", rawName)
 	}
-	c := normalizeCredentials(ps.Credentials)
-	if err := validateCredentialKeys(name, c); err != nil {
+	if entry.Channel != channel {
+		return nil, fmt.Errorf("%s is a %s provider, expected %s", entry.Name, entry.Channel, channel)
+	}
+	name := entry.Name
+	c, err := normalizeCredentials(ps.Credentials)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if err := validateCredentialKeys(entry, c); err != nil {
 		return nil, err
 	}
 	apiKey := first(c, "apikey", "token", "key", "accesstoken")
@@ -239,7 +263,7 @@ func buildProvider(ps ProviderSetup) (provider.Provider, error) {
 		fields := map[string]any{}
 		reserved := map[string]bool{
 			"endpoint": true, "url": true, "baseurl": true, "apikey": true, "token": true,
-			"key": true, "senderid": true, "sender": true, "shortcode": true,
+			"key": true, "accesstoken": true, "senderid": true, "sender": true, "shortcode": true,
 			"tofield": true, "messagefield": true, "format": true, "method": true,
 		}
 		for k, v := range c {
@@ -298,14 +322,31 @@ func buildProvider(ps ProviderSetup) (provider.Provider, error) {
 
 // normalizeCredentials lowercases keys and strips separators so callers can
 // use apiKey, api_key, API-KEY or APIKEY interchangeably.
-func normalizeCredentials(in map[string]string) map[string]string {
+func normalizeCredentials(in map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(in))
+	canonicalValues := make(map[string]string, len(in))
+	conflicts := map[string]bool{}
 	for k, v := range in {
-		k = strings.ToLower(k)
-		k = strings.NewReplacer("_", "", "-", "", " ", "").Replace(k)
-		out[k] = strings.TrimSpace(v)
+		k, v = normCredKey(k), strings.TrimSpace(v)
+		canonical := credentialAliases[k]
+		if canonical == "" {
+			canonical = k
+		}
+		if previous, exists := canonicalValues[canonical]; exists && previous != v {
+			conflicts[displayCred(canonical)] = true
+		}
+		canonicalValues[canonical] = v
+		out[k] = v
 	}
-	return out
+	if len(conflicts) > 0 {
+		keys := make([]string, 0, len(conflicts))
+		for key := range conflicts {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		return nil, fmt.Errorf("conflicting credential values for %s", strings.Join(keys, ", "))
+	}
+	return out, nil
 }
 
 func first(m map[string]string, keys ...string) string {
@@ -343,8 +384,10 @@ var credentialDisplay = map[string]string{
 	"smtp_password": "SMTPPassword", "status_callback": "StatusCallback",
 }
 
+var credentialKeyReplacer = strings.NewReplacer("_", "", "-", "", " ", "")
+
 func normCredKey(k string) string {
-	return strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(k))
+	return credentialKeyReplacer.Replace(strings.ToLower(k))
 }
 
 func displayCred(k string) string {
@@ -411,11 +454,8 @@ func knownCredentialKeys() []string {
 // validateCredentialKeys rejects missing required keys AND any credential the
 // selected provider does not understand. A key that belongs to a different
 // provider produces an explicit hint, so "zoho + domain" fails immediately.
-func validateCredentialKeys(name string, c map[string]string) error {
-	entry, ok := provider.LookupCatalog(name)
-	if !ok {
-		return nil // unknown names are reported by buildProvider's switch
-	}
+func validateCredentialKeys(entry provider.CatalogEntry, c map[string]string) error {
+	name := entry.Name
 	var issues []string
 	for _, req := range entry.Requires {
 		if !hasCredential(c, normCredKey(req)) {
@@ -428,7 +468,7 @@ func validateCredentialKeys(name string, c map[string]string) error {
 			allowed[normCredKey(a)] = true
 		}
 		for key := range c {
-			if allowed[key] {
+			if allowed[key] || allowed[normCredKey(credentialAliases[key])] {
 				continue
 			}
 			canonical := credentialAliases[key]

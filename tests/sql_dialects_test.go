@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,6 +66,24 @@ func testSQLDelivery(t *testing.T, dialect sqlstore.Dialect, dsn string) {
 		return hub
 	}
 	first, second := open(), open()
+
+	// Delimiter-containing names can encode to the same legacy storage key.
+	tpl := &store.Template{TenantID: "tenant::group", Code: "welcome", Bodies: map[string]string{"en": "Original"}}
+	if err := first.Store.SaveTemplate(ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	other := &store.Template{TenantID: "tenant", Code: "group::welcome", Bodies: map[string]string{"en": "Other"}}
+	if err := second.Store.SaveTemplate(ctx, other); !errors.Is(err, store.ErrTemplateConflict) {
+		t.Fatalf("attempt to replace template from another tenant: %v", err)
+	}
+	tpl.Bodies["en"] = "Updated"
+	if err := first.Store.SaveTemplate(ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := second.Store.GetTemplate(ctx, tpl.TenantID, tpl.Code); err != nil || saved.Bodies["en"] != "Updated" {
+		t.Fatalf("read original tenant's update: %+v %v", saved, err)
+	}
+
 	concurrent := func(run func(*notify.NotifyHub)) {
 		t.Helper()
 		start := make(chan struct{})
@@ -94,6 +113,11 @@ func testSQLDelivery(t *testing.T, dialect sqlstore.Dialect, dsn string) {
 	msg, err := second.Store.GetMessageByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
 	if err != nil || msg.Status != store.StatusSent || msg.Body != req.Body {
 		t.Fatalf("load dispatched message: %v", err)
+	}
+	changed := req
+	changed.Body = "Conflicting text"
+	if replay, err := second.Engine.Send(ctx, changed); replay != nil || !errors.Is(err, engine.ErrIdempotencyConflict) {
+		t.Fatalf("changed payload reused SQL reservation: %+v %v", replay, err)
 	}
 	if found, _, err := first.Engine.IngestDeliveryReport(ctx, req.TenantID, &provider.DeliveryReport{
 		Provider: sms.Name(), ProviderMessageID: msg.ProviderMessageID, Status: store.StatusDelivered,

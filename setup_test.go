@@ -131,6 +131,55 @@ func TestSetupRejectsMisplacedCredentials(t *testing.T) {
 	})
 }
 
+func TestSetupRejectsWrongChannelsAndConflictingAliases(t *testing.T) {
+	setup := kn.SetupConfig{
+		SMS: &kn.ProviderSetup{Name: "resend"},
+		EmailFallbacks: []kn.ProviderSetup{
+			{Name: "textsms"},
+			{Name: "resend", Credentials: map[string]string{
+				"api_key": "first-test-value", "token": "second-test-value",
+			}},
+		},
+	}
+	_, err := kn.NewSetup(setup)
+	var configErr *kn.SetupError
+	if !errors.As(err, &configErr) || len(configErr.Issues) != 3 {
+		t.Fatalf("expected separate validation issues, got %v", err)
+	}
+	for _, want := range []string{"expected sms", "expected email", "conflicting credential values for APIKey"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("setup error missing %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "test-value") {
+		t.Fatalf("setup error contains a credential value: %v", err)
+	}
+
+	c, err := kn.QuickStart(kn.QuickConfig{
+		EmailProvider: "resend",
+		EmailCredentials: map[string]string{
+			"access-token": "fixture", "sender-email": "sender@example.com",
+		},
+	})
+	if err != nil {
+		t.Fatalf("documented aliases: %v", err)
+	}
+	defer c.Close()
+}
+
+func TestCatalogLookupDoesNotExposeGlobalCredentials(t *testing.T) {
+	entry, ok := provider.LookupCatalog("resend")
+	if !ok {
+		t.Fatal("resend entry is missing")
+	}
+	entry.Requires[0] = "bad-field"
+	entry.Allows[0] = "bad-field"
+	next, _ := provider.LookupCatalog("resend")
+	if next.Requires[0] != "api_key" || next.Allows[0] != "api_key" {
+		t.Fatalf("catalog lookup was affected by a caller: %+v", next)
+	}
+}
+
 func TestProviderCatalogCoversRequestedVendors(t *testing.T) {
 	want := []string{
 		"whatsapp_cloud", "africastalking", "textsms", "hostpinnacle", "hostraha",

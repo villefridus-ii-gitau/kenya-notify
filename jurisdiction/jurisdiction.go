@@ -1,10 +1,11 @@
-// Package jurisdiction holds country-specific messaging rules. Core delivery
-// code uses the Adapter interface so KE/NG/GH rules can evolve independently.
+// Package jurisdiction provides configurable messaging validation for host
+// applications. Hosts can use an adapter before handing a request to a transport.
 package jurisdiction
 
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -36,7 +37,11 @@ type adapter struct {
 }
 
 func (a adapter) Code() string { return a.code }
-func (a adapter) Rules() Rules { return a.rules }
+func (a adapter) Rules() Rules {
+	rules := a.rules
+	rules.AllowedChannels = slices.Clone(rules.AllowedChannels)
+	return rules
+}
 func (a adapter) Validate(channel, senderID string, parts int) error {
 	if parts <= 0 {
 		return fmt.Errorf("message must have at least one part")
@@ -68,6 +73,7 @@ func NewAdapter(code string, rules Rules) (Adapter, error) {
 	if strings.TrimSpace(code) == "" || rules.MaxParts <= 0 {
 		return nil, errors.New("code and positive MaxParts are required")
 	}
+	rules.AllowedChannels = slices.Clone(rules.AllowedChannels)
 	return adapter{code: strings.ToUpper(strings.TrimSpace(code)), rules: rules}, nil
 }
 
@@ -80,15 +86,22 @@ type Registry struct {
 func NewRegistry() *Registry { return &Registry{adapters: make(map[string]Adapter)} }
 
 func (r *Registry) Register(a Adapter) error {
-	if a == nil || a.Code() == "" {
+	if a == nil {
+		return errors.New("adapter and code are required")
+	}
+	code := strings.ToUpper(strings.TrimSpace(a.Code()))
+	if code == "" {
 		return errors.New("adapter and code are required")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.adapters[a.Code()]; exists {
-		return fmt.Errorf("messaging jurisdiction %s already registered", a.Code())
+	if _, exists := r.adapters[code]; exists {
+		return fmt.Errorf("messaging jurisdiction %s already registered", code)
 	}
-	r.adapters[a.Code()] = a
+	if r.adapters == nil {
+		r.adapters = make(map[string]Adapter)
+	}
+	r.adapters[code] = a
 	return nil
 }
 

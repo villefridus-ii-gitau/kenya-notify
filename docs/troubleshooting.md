@@ -32,6 +32,7 @@ the whole list at once. Keys are case-insensitive: `api_key`, `apiKey` and
 | `ErrRecipientOptedOut` | The recipient sent STOP/TOKA. | Do not message them again unless they consent again. You can review with `IsOptedOut`. |
 | `ErrQuietHoursBlocked` | A marketing message was attempted between 19:00 and 07:00 EAT. | Use `DeferQuiet: true` and run the scheduler. |
 | `ErrRateLimitExceeded` | Too many messages to one recipient in an hour. | Raise `WithRateLimit(n)` or wait. |
+| `ErrIdempotencyConflict` / HTTP 409 | The key is already reserved for a different send. | Retry with the original request. Use a new key for a separate business event. |
 
 ## Provider error codes
 

@@ -34,8 +34,9 @@ go get github.com/kenya-notify/kenya-notify
 ```
 
 Use Go 1.26.11 or later in the 1.26 series, or Go 1.27.4 or later. The sandbox
-runs in memory. See the [production deployment guide](docs/production.md)
-before configuring real providers.
+runs in memory. To embed Kenya Notify in an existing service, create a
+long-lived client with `NewSetupContext` or `QuickStartContext` and use your
+application's startup and request contexts. [Go integration guide](docs/package.md#embed-in-an-existing-service)
 
 ## Try it with no API keys (sandbox)
 

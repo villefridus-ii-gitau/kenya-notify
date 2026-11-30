@@ -38,7 +38,9 @@ Each part can be replaced. `QuickStart` wires the common ones for you;
 
 1. The recipient is normalised (a phone number for SMS/WhatsApp, an email
    address for email).
-2. A template is rendered if you supplied one.
+2. A keyed send compares its normalized request with the saved fingerprint.
+   An exact replay returns the saved message. A fresh send renders any
+   selected template.
 3. The compliance guard checks consent and quiet hours. It may block the
    message or schedule it for 07:00 EAT.
 4. The engine persists a `sending` reservation before contacting a provider.
@@ -78,7 +80,8 @@ database. PostgreSQL, MySQL/MariaDB and SQLite have bundled drivers.
 - Delivery reports cannot cross tenant boundaries.
 - The SQL store uses atomic delivery reservations and scheduled state
   transitions. A custom store can implement `store.MessageStateStore` for
-  the same guarantees across instances. The document adapter's mutex
+  the same guarantees across instances. Custom stores persist the message's
+  idempotency fingerprint along with its other fields. The document adapter's mutex
   coordinates callers to a single store instance.
 
 ## Running as a service

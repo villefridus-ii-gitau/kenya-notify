@@ -41,7 +41,9 @@ token := strings.TrimSpace(os.Getenv("KENYA_NOTIFY_API_TOKEN"))
 if token == "" {
     log.Fatal("KENYA_NOTIFY_API_TOKEN is required")
 }
-client, err := kenyanotify.NewSetup(kenyanotify.SetupConfig{
+startup, cancel := context.WithTimeout(appCtx, 15*time.Second)
+defer cancel()
+client, err := kenyanotify.NewSetupContext(startup, kenyanotify.SetupConfig{
     SMS: &kenyanotify.ProviderSetup{
         Name: "mobilesasa",
         Credentials: map[string]string{
@@ -82,8 +84,11 @@ headers in the [HTTP API guide](api-and-cli.md#3-webhooks-delivery-reports-and-r
   messages. Track the age of the oldest due message and the number of blocked
   or failed messages.
 - Assign each business event a stable `IdempotencyKey` within its tenant.
-  Reusing it returns the saved message. SQL reserves the send or claims the
-  scheduled row before contacting the provider.
+  Reuse it for the same request. A different request with that key returns
+  `ErrIdempotencyConflict` in Go and HTTP 409. Existing records created
+  before request fingerprints were stored retain their original replay
+  behavior. SQL reserves the send or claims the scheduled row before
+  contacting the provider.
 - `sent` means the provider accepted the message. After a timeout or crash,
   a `sending` or `failed` record can represent an uncertain outcome. Check
   provider records before manually resending. A timeout followed by provider

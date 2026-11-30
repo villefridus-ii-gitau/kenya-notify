@@ -4,56 +4,72 @@ import (
 	"context"
 	stdsql "database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"time"
 
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
-	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
-	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers"
+	kenyanotify "github.com/kenya-notify/kenya-notify"
 )
 
 func main() {
-	tmp, _ := os.MkdirTemp("", "kn-shared-*")
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context) error {
+	tmp, err := os.MkdirTemp("", "kn-shared-*")
+	if err != nil {
+		return err
+	}
 	defer os.RemoveAll(tmp)
 
 	hostDB, err := stdsql.Open("sqlite", filepath.Join(tmp, "app.db"))
 	if err != nil {
-		panic(err)
+		return err
 	}
 	defer hostDB.Close()
 
-	_, err = hostDB.Exec(`CREATE TABLE patients (id TEXT PRIMARY KEY, name TEXT, phone TEXT);
-		INSERT INTO patients VALUES ('P100', 'Jane Wanjiku', '0712345678');`)
+	_, err = hostDB.ExecContext(ctx, `CREATE TABLE orders (id TEXT PRIMARY KEY);
+		INSERT INTO orders (id) VALUES ('example-order');`)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
-	hub, err := sdk.NewHub(sdk.Config{
-		SharedSQLDB:          hostDB,
-		Dialect:              sdk.DialectSQLite,
-		TablePrefix:          "kn_",
-		AutoMigrate:          true,
-		SeedDefaultTemplates: true,
-		SeedTenantID:         "gck",
+	// Reuse the host pool and run the example with the sandbox transport.
+	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+	client, err := kenyanotify.NewContext(startup,
+		kenyanotify.WithSharedDB(hostDB),
+		kenyanotify.WithTemplates("shop"),
+	)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	msg, err := client.Send(ctx, kenyanotify.SendOptions{
+		Tenant:         "shop",
+		ActorID:        "order-service",
+		To:             "0712345678",
+		Locale:         "sw",
+		Template:       "otp_verify",
+		Vars:           map[string]any{"code": "558811"},
+		IdempotencyKey: "example-order-otp",
 	})
 	if err != nil {
-		panic(err)
-	}
-	defer hub.Close()
-
-	msg, err := hub.Engine.Send(context.Background(), sdk.SendRequest{
-		TenantID:     "gck",
-		Recipient:    "0712345678",
-		Channel:      sdk.ChannelSMS,
-		Locale:       "sw",
-		TemplateCode: "otp_verify",
-		Vars:         map[string]any{"code": "558811"},
-	})
-	if err != nil {
-		panic(err)
+		return err
 	}
 
-	tables, _ := hub.Store.(*sqlstore.Store).DiscoverTables(context.Background())
-	fmt.Printf("1. Shared DB tables (%d): %v\n", len(tables), tables)
-	fmt.Printf("2. Delivered SMS id=%s phone=%s (%s) status=%s\n", msg.ID, msg.NormalizedPhone, msg.Carrier, msg.Status)
+	fmt.Printf("Sandbox message %s status=%s\n", msg.ID, msg.Status)
+	if err := client.Close(); err != nil {
+		return err
+	}
+	var order string
+	if err := hostDB.QueryRowContext(ctx, "SELECT id FROM orders").Scan(&order); err != nil {
+		return err
+	}
+	fmt.Printf("Host database still available for %s\n", order)
+	return nil
 }

@@ -57,6 +57,18 @@ type Store struct {
 	ownsDB bool
 }
 
+type connectionError struct {
+	operation string
+	dialect   Dialect
+	cause     error
+}
+
+func (e *connectionError) Error() string {
+	return fmt.Sprintf("could not %s %s notification database", e.operation, e.dialect)
+}
+
+func (e *connectionError) Unwrap() error { return e.cause }
+
 var safeIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // canonicalDialect accepts common aliases so configuration coming from flags,
@@ -144,6 +156,18 @@ func NewFromStdDB(db *stdsql.DB, opts Options) (*Store, error) {
 
 // Open opens a dedicated notification database connection and pings it.
 func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
+	return OpenContext(context.Background(), dialect, dsn, opts)
+}
+
+// OpenContext opens a dedicated database and bounds its initial connection check
+// by ctx and the store's ping timeout.
+func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options) (*Store, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dialect = canonicalDialect(dialect)
 	opts.Dialect = dialect
 	cleanOpts, err := normalizeOptions(opts)
@@ -171,18 +195,21 @@ func Open(dialect Dialect, dsn string, opts Options) (*Store, error) {
 	}
 	db, err := stdsql.Open(driver, dsn)
 	if err != nil {
-		return nil, err
+		return nil, &connectionError{operation: "open", dialect: cleanOpts.Dialect, cause: err}
 	}
 	if cleanOpts.Dialect == DialectSQLite {
 		// modernc sqlite serializes writes; a single connection avoids
 		// "database is locked" errors under concurrent access.
 		db.SetMaxOpenConns(1)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &connectionError{operation: "connect to", dialect: cleanOpts.Dialect, cause: err}
 	}
 	return &Store{db: db, opts: cleanOpts, ownsDB: true}, nil
 }
@@ -762,7 +789,42 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 }
 
 func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
-	return s.upsertRow(ctx, "templates", t.TenantID+"::"+t.Code, t.TenantID, t.Code, t)
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	table := s.table("templates")
+	cols := []string{"id", "tenant_id", "ref_key", "payload"}
+	args := []any{t.TenantID + "::" + t.Code, t.TenantID, t.Code, string(raw)}
+	if s.opts.Dialect == DialectMySQL {
+		// Legacy databases can compare keys case-insensitively. Match both
+		// components byte-for-byte before updating an existing row.
+		query := s.insertStatement(table, cols) + " ON DUPLICATE KEY UPDATE payload=IF(" +
+			"BINARY tenant_id=BINARY VALUES(tenant_id) AND BINARY ref_key=BINARY VALUES(ref_key), VALUES(payload), payload)"
+		result, err := s.db.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		rows, err := result.RowsAffected()
+		if err != nil || rows == 2 {
+			return err
+		}
+		// Inserts and unchanged rows can report the same count. Verify the
+		// stored identity to distinguish a rejected write.
+		if _, err := s.GetTemplate(ctx, t.TenantID, t.Code); errors.Is(err, store.ErrNotFound) {
+			return store.ErrTemplateConflict
+		} else {
+			return err
+		}
+	}
+	query := s.insertStatement(table+" AS existing", cols) +
+		" ON CONFLICT (id) DO UPDATE SET payload=excluded.payload" +
+		" WHERE existing.tenant_id=excluded.tenant_id AND existing.ref_key=excluded.ref_key"
+	changed, err := rowChanged(s.db.ExecContext(ctx, query, args...))
+	if err == nil && !changed {
+		return store.ErrTemplateConflict
+	}
+	return err
 }
 
 func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.Template, error) {

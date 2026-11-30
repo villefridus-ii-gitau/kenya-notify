@@ -5,10 +5,12 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/mail"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,8 @@ var (
 	ErrInvalidRequest = errors.New("invalid notification request")
 	// ErrPersistence indicates that notification state could not be read or saved.
 	ErrPersistence = errors.New("notification storage operation failed")
+	// ErrIdempotencyConflict indicates a key was already used for a different send.
+	ErrIdempotencyConflict = errors.New("idempotency key already used for a different notification")
 	// ErrReceiptPending indicates that the provider's dispatch reference has
 	// not been saved. A webhook caller can retry this receipt.
 	ErrReceiptPending = errors.New("delivery receipt has no matching dispatch")
@@ -179,7 +183,7 @@ func normalizeRecipient(ch store.Channel, raw string) (string, string, error) {
 		return address.Address, "", nil
 	default:
 		if raw == "" {
-			return "", "", fmt.Errorf("%w: recipient is required", ErrInvalidRequest)
+			return "", "", fmt.Errorf("%w: %s recipient is required", ErrInvalidRequest, ch)
 		}
 		return raw, "", nil
 	}
@@ -211,6 +215,33 @@ func storageError(operation string, err error) error {
 	return fmt.Errorf("%w: %s: %w", ErrPersistence, operation, err)
 }
 
+func requestFingerprint(req SendRequest) (string, error) {
+	// The tenant and key already identify the reservation. The actor can differ
+	// when a worker retries the same delivery.
+	req.TenantID, req.IdempotencyKey, req.ActorID = "", "", ""
+	if req.ScheduleAt != nil {
+		scheduled := req.ScheduleAt.UTC()
+		req.ScheduleAt = &scheduled
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: idempotent send variables and metadata must be JSON-serializable", ErrInvalidRequest)
+	}
+	return fmt.Sprintf("v1:%x", sha256.Sum256(raw)), nil
+}
+
+func replayMessage(existing *store.Message, tenant, key, fingerprint string) (*store.Message, error) {
+	if existing == nil || existing.TenantID != tenant || existing.IdempotencyKey != key || key == "" {
+		return nil, storageError("loading idempotent message", errors.New("reservation does not match tenant and key"))
+	}
+	// Older records only have the key. Their complete original request cannot
+	// be reconstructed from the rendered message.
+	if existing.IdempotencyFingerprint != "" && existing.IdempotencyFingerprint != fingerprint {
+		return nil, ErrIdempotencyConflict
+	}
+	return existing, nil
+}
+
 // Send validates, renders, compliance-checks, and delivers (or schedules) req across
 // its primary channel and any configured fallback channels.
 func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, error) {
@@ -229,27 +260,43 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	if !req.Channel.Valid() {
 		return nil, fmt.Errorf("%w: unsupported channel", ErrInvalidRequest)
 	}
-	fallback := make([]store.Channel, 0, min(len(req.FallbackChannels), 3))
-	seen := map[store.Channel]bool{req.Channel: true}
+	var fallback []store.Channel
 	for _, ch := range req.FallbackChannels {
 		ch = normalizeChannel(ch)
 		if !ch.Valid() {
 			return nil, fmt.Errorf("%w: unsupported fallback channel", ErrInvalidRequest)
 		}
-		if !seen[ch] {
-			seen[ch] = true
+		if ch != req.Channel && !slices.Contains(fallback, ch) {
 			fallback = append(fallback, ch)
 		}
 	}
+	req.FallbackChannels = fallback
 	req.Category = store.Category(strings.ToLower(strings.TrimSpace(string(req.Category))))
 	if req.Category != "" && !req.Category.Valid() {
 		return nil, fmt.Errorf("%w: unsupported category", ErrInvalidRequest)
 	}
+	req.TemplateCode = strings.TrimSpace(req.TemplateCode)
+	req.Locale = strings.ToLower(strings.TrimSpace(req.Locale))
+	if req.Locale == "" {
+		req.Locale = "en"
+	}
+	if req.Category == "" && req.TemplateCode == "" {
+		req.Category = store.CategoryTransactional
+	}
 	if len(req.IdempotencyKey) > 255 || strings.ContainsRune(req.IdempotencyKey, 0) {
 		return nil, fmt.Errorf("%w: idempotency_key must be at most 255 bytes", ErrInvalidRequest)
 	}
-	var messageID string
+	recipient, carrier, err := normalizeRecipient(req.Channel, req.Recipient)
+	if err != nil {
+		return nil, err
+	}
+	req.Recipient = recipient
+	var messageID, fingerprint string
 	if req.IdempotencyKey != "" {
+		fingerprint, err = requestFingerprint(req)
+		if err != nil {
+			return nil, err
+		}
 		digest := sha256.Sum256([]byte(req.IdempotencyKey))
 		messageID = fmt.Sprintf("msg_%x", digest[:16])
 		unlock, err := e.idemLocks.lock(ctx, req.TenantID+"::"+messageID)
@@ -258,8 +305,8 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		}
 		defer unlock()
 		existing, err := e.store.GetMessageByIdempotencyKey(ctx, req.TenantID, req.IdempotencyKey)
-		if err == nil && existing != nil {
-			return existing, nil
+		if err == nil {
+			return replayMessage(existing, req.TenantID, req.IdempotencyKey, fingerprint)
 		}
 		// A failed lookup must not silently turn into a duplicate send.
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -270,10 +317,6 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	}
 
 	now := e.clock()
-	recipient, carrier, err := normalizeRecipient(req.Channel, req.Recipient)
-	if err != nil {
-		return nil, err
-	}
 	var normE164 string
 	if req.Channel == store.ChannelSMS || req.Channel == store.ChannelWhatsApp {
 		normE164 = recipient
@@ -282,9 +325,6 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	subj := req.Subject
 	body := req.Body
 	loc := req.Locale
-	if loc == "" {
-		loc = "en"
-	}
 	cat := req.Category
 	if req.TemplateCode != "" {
 		tplSubj, tplBody, usedLoc, tplCat, err := e.templates.Render(ctx, req.TenantID, req.TemplateCode, loc, req.Vars)
@@ -314,26 +354,27 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 
 	segs, _, cost := templates.CalculateSMSSegments(body)
 	msg := &store.Message{
-		ID:               messageID,
-		TenantID:         req.TenantID,
-		IdempotencyKey:   req.IdempotencyKey,
-		Recipient:        recipient,
-		NormalizedPhone:  normE164,
-		Carrier:          carrier,
-		Channel:          req.Channel,
-		ActiveChannel:    req.Channel,
-		FallbackChannels: fallback,
-		Category:         cat,
-		Locale:           loc,
-		TemplateCode:     req.TemplateCode,
-		Subject:          subj,
-		Body:             body,
-		Segments:         segs,
-		EstimatedCostKES: cost,
-		Status:           store.StatusSending,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-		Metadata:         req.Metadata,
+		ID:                     messageID,
+		TenantID:               req.TenantID,
+		IdempotencyKey:         req.IdempotencyKey,
+		IdempotencyFingerprint: fingerprint,
+		Recipient:              recipient,
+		NormalizedPhone:        normE164,
+		Carrier:                carrier,
+		Channel:                req.Channel,
+		ActiveChannel:          req.Channel,
+		FallbackChannels:       fallback,
+		Category:               cat,
+		Locale:                 loc,
+		TemplateCode:           req.TemplateCode,
+		Subject:                subj,
+		Body:                   body,
+		Segments:               segs,
+		EstimatedCostKES:       cost,
+		Status:                 store.StatusSending,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+		Metadata:               req.Metadata,
 	}
 
 	deferUntil, compErr := e.guard.CheckSend(ctx, req.TenantID, recipient, req.Channel, cat, now, req.DeferOnQuietHours)
@@ -360,10 +401,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		if err != nil {
 			return nil, storageError("loading reserved message", err)
 		}
-		if existing.IdempotencyKey != msg.IdempotencyKey || msg.IdempotencyKey == "" {
-			return nil, storageError("reserving message", errors.New("message ID collision"))
-		}
-		return existing, nil
+		return replayMessage(existing, msg.TenantID, msg.IdempotencyKey, fingerprint)
 	}
 	if compErr != nil {
 		e.logAudit(ctx, req.TenantID, req.ActorID, "message.blocked", msg.ID, "blocked", map[string]any{"reason": compErr.Error(), "category": cat})

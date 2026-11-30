@@ -32,6 +32,7 @@ const (
 	colAudit       = "audit"
 	colMsgIndex    = "message_index"     // tenant | "__all__" -> []message key
 	colIDemIndex   = "idempotency_index" // tenant::key -> message key
+	colIDemScope   = "idempotency_scope" // length-prefixed tenant + key -> message key
 	colProviderIdx = "provider_index"    // provider message ID -> message key
 	colProviderKey = "provider_scope"    // tenant + provider + receipt ID -> message key
 	colOptoutIdx   = "optout_index"      // tenant::recipient -> []optout key
@@ -167,7 +168,7 @@ func (s *Store) saveMessage(ctx context.Context, m *store.Message) error {
 	}
 	refKey, _ := json.Marshal(key)
 	if m.IdempotencyKey != "" {
-		if err := s.col.Put(ctx, colIDemIndex, m.TenantID+"::"+m.IdempotencyKey, refKey); err != nil {
+		if err := s.col.Put(ctx, colIDemScope, scopedKey(m.TenantID, m.IdempotencyKey), refKey); err != nil {
 			return err
 		}
 	}
@@ -185,7 +186,11 @@ func (s *Store) saveMessage(ctx context.Context, m *store.Message) error {
 }
 
 func providerKey(tenantID, provider, id string) string {
-	return strconv.Itoa(len(tenantID)) + ":" + tenantID + strconv.Itoa(len(provider)) + ":" + provider + id
+	return scopedKey(tenantID, scopedKey(provider, id))
+}
+
+func scopedKey(scope, value string) string {
+	return strconv.Itoa(len(scope)) + ":" + scope + value
 }
 
 func (s *Store) loadMessage(ctx context.Context, tenantID, id string) (*store.Message, error) {
@@ -244,7 +249,16 @@ func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key st
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	match := func(m *store.Message) bool { return m.TenantID == tenantID && m.IdempotencyKey == key }
-	m, err := s.findIndexedMessage(ctx, colIDemIndex, tenantID+"::"+key, match)
+	m, err := s.findIndexedMessage(ctx, colIDemScope, scopedKey(tenantID, key), match)
+	if !errors.Is(err, store.ErrNotFound) {
+		return m, err
+	}
+	if _, inMemory := s.col.(*memCol); inMemory {
+		// Every in-memory write maintains this index. Only external adapters
+		// can contain older or directly written documents without an index.
+		return nil, store.ErrNotFound
+	}
+	m, err = s.findIndexedMessage(ctx, colIDemIndex, tenantID+"::"+key, match)
 	if !errors.Is(err, store.ErrNotFound) {
 		return m, err
 	}
@@ -380,8 +394,25 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(t)
-	return s.col.Put(ctx, colTemplates, t.TenantID+"::"+t.Code, b)
+	key := t.TenantID + "::" + t.Code
+	previous, err := s.col.Get(ctx, colTemplates, key)
+	switch {
+	case err == nil:
+		var existing store.Template
+		if err := json.Unmarshal(previous, &existing); err != nil {
+			return err
+		}
+		if existing.TenantID != t.TenantID || existing.Code != t.Code {
+			return store.ErrTemplateConflict
+		}
+	case !errors.Is(err, store.ErrNotFound):
+		return err
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	return s.col.Put(ctx, colTemplates, key, b)
 }
 
 func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.Template, error) {

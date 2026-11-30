@@ -15,10 +15,31 @@ import (
 )
 
 type (
-	Phone       = kn.Phone
-	Client      = kn.Client
-	SendOptions = kn.SendOptions
-	Option      = kn.Option
+	Phone          = kn.Phone
+	Client         = kn.Client
+	SendOptions    = kn.SendOptions
+	Option         = kn.Option
+	Message        = kn.Message
+	MessageStatus  = kn.MessageStatus
+	WebhookSecrets = kn.WebhookSecrets
+)
+
+const (
+	StatusQueued    = kn.StatusQueued
+	StatusScheduled = kn.StatusScheduled
+	StatusSending   = kn.StatusSending
+	StatusSent      = kn.StatusSent
+	StatusDelivered = kn.StatusDelivered
+	StatusRead      = kn.StatusRead
+	StatusFailed    = kn.StatusFailed
+	StatusBlocked   = kn.StatusBlocked
+)
+
+var (
+	ErrInvalidRequest      = kn.ErrInvalidRequest
+	ErrIdempotencyConflict = kn.ErrIdempotencyConflict
+	ErrPersistence         = kn.ErrPersistence
+	ErrReceiptPending      = kn.ErrReceiptPending
 )
 
 // Normalize parses a Kenyan phone number into E.164/MSISDN/carrier form.
@@ -50,6 +71,11 @@ func SMSSegments(text string) (int, string, float64) { return kn.SMSSegments(tex
 
 // NewClient constructs a configured client; New() uses in-memory sandbox mode.
 func NewClient(opts ...Option) (*Client, error) { return kn.New(opts...) }
+
+// NewClientContext constructs a client using ctx for setup.
+func NewClientContext(ctx context.Context, opts ...Option) (*Client, error) {
+	return kn.NewContext(ctx, opts...)
+}
 
 // Send sends a plain-text SMS with the process-wide in-memory client.
 func Send(ctx context.Context, to, body string) (*kn.Message, error) { return kn.Send(ctx, to, body) }

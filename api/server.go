@@ -14,9 +14,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kenya-notify/kenya-notify/compliance"
 	"github.com/kenya-notify/kenya-notify/engine"
@@ -92,6 +94,14 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 	if mux == nil || hub == nil {
 		return nil, fmt.Errorf("mux and hub are required")
 	}
+	rawPrefix := strings.TrimSpace(opts.Prefix)
+	prefix := routes.NormalizePrefix(rawPrefix)
+	if (prefix == "" && rawPrefix != "" && rawPrefix != "/") ||
+		(prefix != "" && path.Clean(prefix) != prefix) ||
+		strings.ContainsAny(prefix, "{}%?#\\") ||
+		strings.ContainsFunc(prefix, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return nil, fmt.Errorf("kenya-notify: mount prefix must be a literal URL path")
+	}
 	srv := NewServer(hub)
 	if opts.WhatsAppSecret != "" {
 		srv.WhatsAppSecret = opts.WhatsAppSecret
@@ -117,13 +127,25 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 	if opts.MaxBodyBytes > 0 {
 		srv.maxBodyBytes = opts.MaxBodyBytes
 	}
-	prefix := routes.NormalizePrefix(opts.Prefix)
-	if prefix == "" {
-		mux.Handle("/", srv)
-	} else {
-		mux.Handle(prefix+"/", http.StripPrefix(prefix, srv))
+	var handler http.Handler = srv
+	if prefix != "" {
+		handler = http.StripPrefix(prefix, srv)
+	}
+	if err := registerMount(mux, prefix+"/", handler); err != nil {
+		return nil, err
 	}
 	return srv, nil
+}
+
+func registerMount(mux *http.ServeMux, pattern string, handler http.Handler) (err error) {
+	// ServeMux reports a registration conflict by panicking.
+	defer func() {
+		if conflict := recover(); conflict != nil {
+			err = fmt.Errorf("kenya-notify: cannot mount %q: %v", pattern, conflict)
+		}
+	}()
+	mux.Handle(pattern, handler)
+	return nil
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +349,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal storage or service error")
 			return
 		}
-		writePage(w, "messages", list, f)
+		writePage(w, "messages", messageResponses(list), f)
 	case http.MethodPost:
 		var req engine.SendRequest
 		if !s.decodeJSON(w, r, &req, false) {
@@ -338,6 +360,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			status := http.StatusBadGateway
 			message := "delivery failed"
 			switch {
+			case errors.Is(err, engine.ErrIdempotencyConflict):
+				writeError(w, http.StatusConflict, err.Error())
+				return
 			case errors.Is(err, engine.ErrPersistence):
 				writeError(w, http.StatusInternalServerError, "internal storage or service error")
 				return
@@ -351,10 +376,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusTooManyRequests
 				message = err.Error()
 			}
-			writeJSON(w, status, map[string]any{"error": message, "message": msg})
+			writeJSON(w, status, map[string]any{"error": message, "message": messageResponse(msg)})
 			return
 		}
-		writeJSON(w, http.StatusCreated, msg)
+		writeJSON(w, http.StatusCreated, messageResponse(msg))
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "GET or POST required")
 	}
@@ -376,7 +401,7 @@ func (s *Server) handleMessagesBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msgs, okCnt, failCnt := s.Hub.Engine.SendBatch(r.Context(), body.Messages)
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "succeeded": okCnt, "failed": failCnt})
+	writeJSON(w, http.StatusOK, map[string]any{"messages": messageResponses(msgs), "succeeded": okCnt, "failed": failCnt})
 }
 
 func (s *Server) handleProcessScheduled(w http.ResponseWriter, r *http.Request) {
@@ -414,7 +439,28 @@ func (s *Server) handleMessageItem(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, msg)
+	writeJSON(w, http.StatusOK, messageResponse(msg))
+}
+
+// The outer field shadows the stored fingerprint when encoding the API response.
+type httpMessage struct {
+	*store.Message
+	Fingerprint *string `json:"idempotency_fingerprint,omitempty"`
+}
+
+func messageResponse(msg *store.Message) *httpMessage {
+	if msg == nil {
+		return nil
+	}
+	return &httpMessage{Message: msg}
+}
+
+func messageResponses(msgs []*store.Message) []httpMessage {
+	out := make([]httpMessage, len(msgs))
+	for i, msg := range msgs {
+		out[i] = httpMessage{Message: msg}
+	}
+	return out
 }
 
 func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
@@ -433,7 +479,14 @@ func (s *Server) handleTemplates(w http.ResponseWriter, r *http.Request) {
 		}
 		saved, err := s.Hub.Templates.Upsert(r.Context(), &tpl)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+			switch {
+			case errors.Is(err, store.ErrTemplateConflict):
+				writeError(w, http.StatusConflict, err.Error())
+			case errors.Is(err, templates.ErrInvalidTemplate):
+				writeError(w, http.StatusBadRequest, err.Error())
+			default:
+				writeError(w, http.StatusInternalServerError, "could not save template")
+			}
 			return
 		}
 		writeJSON(w, http.StatusCreated, saved)

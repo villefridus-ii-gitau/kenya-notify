@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/kenya-notify/kenya-notify/api"
@@ -15,6 +16,46 @@ import (
 	"github.com/kenya-notify/kenya-notify/provider"
 	"github.com/kenya-notify/kenya-notify/store"
 )
+
+func TestIdempotencyConflictAndPrivateFingerprint(t *testing.T) {
+	hub, err := notify.New(notify.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	srv := api.NewServer(hub)
+	send := func(body string) *httptest.ResponseRecorder {
+		data, err := json.Marshal(engine.SendRequest{
+			TenantID: "tenant", Recipient: "0712345678", Body: body, IdempotencyKey: "one-send",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doRaw(srv, http.MethodPost, "/v1/messages", data, nil)
+	}
+	reply := send("original text")
+	var msg store.Message
+	if reply.Code != http.StatusCreated || json.Unmarshal(reply.Body.Bytes(), &msg) != nil || msg.ID == "" ||
+		strings.Contains(reply.Body.String(), "idempotency_fingerprint") {
+		t.Fatalf("original send: %d %s", reply.Code, reply.Body)
+	}
+	for _, target := range []string{
+		"/v1/messages?tenant_id=tenant",
+		"/v1/messages/" + msg.ID + "?tenant_id=tenant",
+	} {
+		reply = doRaw(srv, http.MethodGet, target, nil, nil)
+		if reply.Code != http.StatusOK || strings.Contains(reply.Body.String(), "idempotency_fingerprint") {
+			t.Fatalf("message lookup: %d %s", reply.Code, reply.Body)
+		}
+	}
+	reply = send("changed text")
+	if reply.Code != http.StatusConflict || strings.Contains(reply.Body.String(), "original text") {
+		t.Fatalf("conflicting send: %d %s", reply.Code, reply.Body)
+	}
+	if hub.Mocks[store.ChannelSMS].SentCount() != 1 {
+		t.Fatal("expected exactly one dispatch")
+	}
+}
 
 func TestLiveAPIRequiresAuthorizationAndSandboxVerificationIsIsolated(t *testing.T) {
 	sms := provider.NewMockProvider(store.ChannelSMS, "test_live_sms")

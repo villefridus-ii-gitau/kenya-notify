@@ -73,7 +73,8 @@ func TestFallbackIdempotencyQuietHoursAndStopWebhook(t *testing.T) {
 
 	dup, err := eng.Send(ctx, SendRequest{
 		TenantID: "gck", Recipient: "0712345678", Channel: store.ChannelWhatsApp,
-		TemplateCode: "otp_verify", Vars: map[string]any{"code": "778899"}, IdempotencyKey: "otp-p1-1",
+		FallbackChannels: []store.Channel{store.ChannelSMS},
+		Locale:           "sw", TemplateCode: "otp_verify", Vars: map[string]any{"code": "778899"}, IdempotencyKey: "otp-p1-1",
 	})
 	if err != nil || dup.ID != msg.ID || sms.SentCount() != 1 {
 		t.Fatalf("idempotency failed: dup=%s orig=%s sent=%d err=%v", dup.ID, msg.ID, sms.SentCount(), err)
@@ -106,6 +107,56 @@ func TestFallbackIdempotencyQuietHoursAndStopWebhook(t *testing.T) {
 	cnt, err := eng.ProcessScheduled(ctx, "gck", sched.ScheduledFor.Add(time.Minute))
 	if err != nil || cnt != 1 {
 		t.Fatalf("expected 1 scheduled message dispatched, got %d err=%v", cnt, err)
+	}
+}
+
+func TestIdempotencyValidatesOriginalRequestWithoutRenderingAgain(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	tpl := templates.NewRegistry(st)
+	template := &store.Template{TenantID: "test", Code: "hello", Bodies: map[string]string{"en": "Hello {{.name}}"}}
+	if _, err := tpl.Upsert(ctx, template); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st, tpl, compliance.NewGuard(st, nil, 0), nil, nil)
+	sms := provider.NewMockProvider(store.ChannelSMS, "sms")
+	eng.RegisterProvider(sms)
+
+	first := SendRequest{
+		TenantID: "test", Recipient: "0712 345 678", TemplateCode: "hello",
+		IdempotencyKey: "one-send", ActorID: "actor",
+		Vars: map[string]any{"name": "Amina"},
+	}
+	msg, err := eng.Send(ctx, first)
+	if err != nil || msg.Body != "Hello Amina" {
+		t.Fatalf("initial send: %+v %v", msg, err)
+	}
+	template.Bodies["en"] = "Habari {{.name}}"
+	if _, err := tpl.Upsert(ctx, template); err != nil {
+		t.Fatal(err)
+	}
+
+	retry := first
+	retry.IdempotencyKey, retry.Recipient, retry.Channel, retry.Locale, retry.ActorID = "one-send", "+254712345678", "SMS", "EN", "worker"
+	replayed, err := eng.Send(ctx, retry)
+	if err != nil || replayed.ID != msg.ID || replayed.Body != msg.Body {
+		t.Fatalf("replay after template change: %+v %v", replayed, err)
+	}
+	retry.Vars = map[string]any{"name": "Jane"}
+	if result, err := eng.Send(ctx, retry); !errors.Is(err, ErrIdempotencyConflict) || result != nil {
+		t.Fatalf("reused key with changed payload: %+v %v", result, err)
+	}
+	if sms.SentCount() != 1 {
+		t.Fatalf("expected one send, got %d", sms.SentCount())
+	}
+
+	legacy := &store.Message{ID: "msg_legacy", TenantID: "test", IdempotencyKey: " old-key "}
+	if err := st.SaveMessage(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	retry.IdempotencyKey = legacy.IdempotencyKey
+	if replayed, err := eng.Send(ctx, retry); err != nil || replayed.ID != legacy.ID {
+		t.Fatalf("legacy replay: %+v %v", replayed, err)
 	}
 }
 

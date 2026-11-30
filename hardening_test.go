@@ -6,10 +6,101 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	kn "github.com/kenya-notify/kenya-notify"
+	"github.com/kenya-notify/kenya-notify/provider"
+	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/kenya-notify/kenya-notify/store/nosql"
 )
+
+type startupStore struct {
+	store.Store
+	started chan struct{}
+	closes  atomic.Int32
+}
+
+func (s *startupStore) Migrate(ctx context.Context) error {
+	close(s.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *startupStore) Close() error {
+	s.closes.Add(1)
+	return s.Store.Close()
+}
+
+func TestStartupCancellationClosesOwnedStore(t *testing.T) {
+	st := &startupStore{Store: nosql.NewMemoryStore(), started: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := kn.NewContext(ctx, kn.WithStore(st))
+		finished <- err
+	}()
+	select {
+	case <-st.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not reach migration")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) || st.closes.Load() != 1 {
+			t.Fatalf("startup cancellation: error=%v close count=%d", err, st.closes.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not stop after cancellation")
+	}
+}
+
+func TestExplicitInvalidConfigCannotSelectSandbox(t *testing.T) {
+	var missingStore *nosql.Store
+	var missingProvider *provider.MockProvider
+	for name, opt := range map[string]kn.Option{
+		"database": kn.WithSQL("", ""), "shared database": kn.WithSharedDB(nil),
+		"custom store": kn.WithStore(missingStore), "provider": kn.WithProvider(missingProvider),
+		"audit database": kn.WithAuditDB("", ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if client, err := kn.New(opt); err == nil || client != nil {
+				t.Fatalf("invalid option produced client %v and error %v", client, err)
+			}
+		})
+	}
+}
+
+func TestConcurrentDefaultResetAndClose(t *testing.T) {
+	st := &startupStore{Store: nosql.NewMemoryStore()}
+	client, err := kn.New(kn.WithStore(st), kn.WithoutAutoMigrate())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = kn.ResetDefault() })
+	var group sync.WaitGroup
+	for range 16 {
+		group.Go(func() {
+			if err := client.Close(); err != nil {
+				t.Errorf("close: %v", err)
+			}
+			if err := kn.ResetDefault(); err != nil {
+				t.Errorf("reset: %v", err)
+			}
+			if client, err := kn.Default(); err != nil || client == nil {
+				t.Errorf("default: %v %v", client, err)
+			}
+		})
+	}
+	group.Wait()
+	if got := st.closes.Load(); got != 1 {
+		t.Fatalf("store closed %d times", got)
+	}
+}
 
 func TestNilClientNeverPanics(t *testing.T) {
 	var c *kn.Client

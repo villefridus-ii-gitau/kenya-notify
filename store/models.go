@@ -71,33 +71,35 @@ type DeliveryAttempt struct {
 
 // Message represents a persisted notification and its fallback delivery trace.
 type Message struct {
-	ID                string            `json:"id"`
-	TenantID          string            `json:"tenant_id"`
-	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
-	Recipient         string            `json:"recipient"`
-	NormalizedPhone   string            `json:"normalized_phone,omitempty"`
-	Carrier           string            `json:"carrier,omitempty"`
-	Channel           Channel           `json:"channel"`
-	ActiveChannel     Channel           `json:"active_channel"`
-	FallbackChannels  []Channel         `json:"fallback_channels,omitempty"`
-	Category          Category          `json:"category"`
-	Locale            string            `json:"locale"`
-	TemplateCode      string            `json:"template_code,omitempty"`
-	Subject           string            `json:"subject,omitempty"`
-	Body              string            `json:"body"`
-	Segments          int               `json:"segments,omitempty"`
-	EstimatedCostKES  float64           `json:"estimated_cost_kes,omitempty"`
-	Status            MessageStatus     `json:"status"`
-	Provider          string            `json:"provider,omitempty"`
-	ProviderMessageID string            `json:"provider_message_id,omitempty"`
-	ScheduledFor      *time.Time        `json:"scheduled_for,omitempty"`
-	SentAt            *time.Time        `json:"sent_at,omitempty"`
-	DeliveredAt       *time.Time        `json:"delivered_at,omitempty"`
-	FailureReason     string            `json:"failure_reason,omitempty"`
-	Attempts          []DeliveryAttempt `json:"attempts,omitempty"`
-	CreatedAt         time.Time         `json:"created_at"`
-	UpdatedAt         time.Time         `json:"updated_at"`
-	Metadata          map[string]any    `json:"metadata,omitempty"`
+	ID             string `json:"id"`
+	TenantID       string `json:"tenant_id"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	// IdempotencyFingerprint is persistence metadata used to compare retries.
+	IdempotencyFingerprint string            `json:"idempotency_fingerprint,omitempty"`
+	Recipient              string            `json:"recipient"`
+	NormalizedPhone        string            `json:"normalized_phone,omitempty"`
+	Carrier                string            `json:"carrier,omitempty"`
+	Channel                Channel           `json:"channel"`
+	ActiveChannel          Channel           `json:"active_channel"`
+	FallbackChannels       []Channel         `json:"fallback_channels,omitempty"`
+	Category               Category          `json:"category"`
+	Locale                 string            `json:"locale"`
+	TemplateCode           string            `json:"template_code,omitempty"`
+	Subject                string            `json:"subject,omitempty"`
+	Body                   string            `json:"body"`
+	Segments               int               `json:"segments,omitempty"`
+	EstimatedCostKES       float64           `json:"estimated_cost_kes,omitempty"`
+	Status                 MessageStatus     `json:"status"`
+	Provider               string            `json:"provider,omitempty"`
+	ProviderMessageID      string            `json:"provider_message_id,omitempty"`
+	ScheduledFor           *time.Time        `json:"scheduled_for,omitempty"`
+	SentAt                 *time.Time        `json:"sent_at,omitempty"`
+	DeliveredAt            *time.Time        `json:"delivered_at,omitempty"`
+	FailureReason          string            `json:"failure_reason,omitempty"`
+	Attempts               []DeliveryAttempt `json:"attempts,omitempty"`
+	CreatedAt              time.Time         `json:"created_at"`
+	UpdatedAt              time.Time         `json:"updated_at"`
+	Metadata               map[string]any    `json:"metadata,omitempty"`
 }
 
 // Template stores a multilingual (en/sw) notification template.

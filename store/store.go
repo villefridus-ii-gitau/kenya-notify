@@ -11,7 +11,12 @@ var ErrNotFound = errors.New("record not found")
 // ErrAuditConflict signals that another writer already appended this sequence.
 var ErrAuditConflict = errors.New("audit sequence already exists")
 
+// ErrTemplateConflict means a stored template key belongs to another template.
+var ErrTemplateConflict = errors.New("template storage key already in use")
+
 // Store defines the persistence contract shared across SQL and NoSQL backends.
+// Message records must preserve IdempotencyFingerprint and use tenant-scoped
+// identity for primary-key and idempotency lookups.
 type Store interface {
 	Migrate(ctx context.Context) error
 	Close() error

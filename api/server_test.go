@@ -91,3 +91,29 @@ func TestAPIServerMountAndWorkflows(t *testing.T) {
 		t.Fatalf("verify/run failed: %d %+v", code, rep)
 	}
 }
+
+func TestMountReturnsErrorsForConflictingAndInvalidPrefixes(t *testing.T) {
+	hub, err := notify.New(notify.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/notify/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	for _, prefix := range []string{"/notify", "/{catchall...}", "/../notify", "/%6eotify", "//"} {
+		if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: prefix}); err == nil {
+			t.Errorf("expected mount error for %q", prefix)
+		}
+	}
+	code, _ := doJSON(t, mux, http.MethodGet, "/notify/health", nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("host handler changed after rejected mount: %d", code)
+	}
+	if _, err := api.Mount(mux, hub, api.MountOptions{Prefix: "services/notifications/"}); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = doJSON(t, mux, http.MethodGet, "/services/notifications/health", nil)
+	if code != http.StatusOK {
+		t.Fatalf("valid embedded handler: %d", code)
+	}
+}

@@ -88,7 +88,36 @@ Other useful options:
 | `WithAuditDB(dialect, dsn)` | Keep the audit trail in a separate database. |
 | `WithSchema(name)` | Use a separate PostgreSQL schema. |
 
-Always call `defer client.Close()` when you are done.
+### Embed in an existing service
+
+Use a single client per configuration. `NewContext`, `NewSetupContext` and
+`QuickStartContext` accept the host's startup context. Use the request or
+worker context for each later send. The `sdk/go` facade provides
+`NewClientContext`, `NewSetupContext` and `QuickStartContext`.
+
+```go
+startup, cancel := context.WithTimeout(appCtx, 15*time.Second)
+defer cancel()
+
+client, err := kenyanotify.NewSetupContext(startup, providerConfig,
+    kenyanotify.WithSharedDB(appDB),
+    kenyanotify.WithoutAutoMigrate(),
+)
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+Choose one primary store. `WithSharedDB` keeps the host's pool open when the
+client closes. `WithStore` hands responsibility for closing the supplied
+store to the client. Explicit invalid storage or provider configuration
+returns an error at startup.
+
+Run migrations before startup when using `WithoutAutoMigrate()`. Set the
+same prefix and schema on the migrator and client. For a shared private
+SQLite in-memory database, use a host pool with a single connection so every
+query sees the same tables. [Database setup and upgrades](production.md#database-and-upgrades)
 
 ## 3. Send messages
 
@@ -103,6 +132,7 @@ msg, err := client.SendText(ctx, "0712345678", "Hello")
 ```go
 msg, err := client.Send(ctx, kenyanotify.SendOptions{
     Tenant:         "my-tenant",
+    ActorID:        "order-service",
     To:             "0712345678",
     Channel:        kenyanotify.ChannelWhatsApp,
     Fallback:       []kenyanotify.Channel{kenyanotify.ChannelSMS},
@@ -122,9 +152,16 @@ msg, err := client.Send(ctx, kenyanotify.SendOptions{
 | `Category` | `transactional`, `service`, `marketing` or `emergency` — controls quiet-hour rules. |
 | `Template` / `Vars` | A saved template code and its placeholder values. |
 | `Subject` | Email subject only. |
-| `IdempotencyKey` | A stable reference within the tenant. Reuse it to retrieve the original send and its current status. |
+| `ActorID` | A trusted application or user identifier to record in the audit trail. |
+| `IdempotencyKey` | A stable reference within the tenant. Replaying the same request returns the saved message and its current status. |
 | `ScheduleAt` | Send at a future time. |
 | `DeferQuiet` | Move promotional messages to 07:00 EAT if sent at night. |
+
+Reuse a key with the same recipient, content, template variables, scheduling
+options and metadata. Keyed requests require JSON-serializable variables and
+metadata. A different normalized request with the same key returns
+`ErrIdempotencyConflict`. An exact retry returns the original rendered
+message even if the template has changed.
 
 ### Many messages at once
 
@@ -147,8 +184,9 @@ valid, err := client.VerifyAudit(ctx, "my-tenant")
 
 ## 4. Mount the HTTP API in your own server
 
-Use `client.Mount(mux, "/api/notify")` to serve the API at a prefix, or
-use `client.Handler()` directly. Configure `WithHTTPBearerToken(token)`
+Check the error from `client.Mount(mux, "/api/notify")` when registering the
+API on a host mux. Mount prefixes are literal URL paths. You can also wrap
+`client.Handler()` directly. Configure `WithHTTPBearerToken(token)`
 for live administrative routes. If the host enforces access control on the
 handler, use `WithTrustedHTTPMiddleware()`. Configure webhook secrets
 independently. [HTTP setup and server timeouts](api-and-cli.md#2-serve-the-http-api-from-go)
@@ -160,6 +198,9 @@ For full internal access (audit log, templates, store) use `client.Hub()`.
 ```go
 msg, err := client.Send(ctx, opts)
 if err != nil {
+    if errors.Is(err, kenyanotify.ErrIdempotencyConflict) {
+        return err
+    }
     switch kenyanotify.ErrorCodeOf(err) {
     case "authentication_failed":
         log.Println("check the API key")
@@ -186,6 +227,6 @@ errors are returned as a `*kenyanotify.SetupError`. [Troubleshooting](troublesho
   webhook is rejected.
 - HTTP request bodies are capped at 1 MiB by default.
 - A delivery report from one tenant cannot change another tenant's message.
-- SQL workers reserve a message before calling a provider. Reusing the same
-  idempotency key returns the stored state, including an in-progress send.
+- SQL workers reserve a message before calling a provider. A same-request
+  retry returns the stored state, including an in-progress send.
 - Storage errors during opt-out, rate-limit or idempotency checks stop the send.

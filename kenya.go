@@ -85,18 +85,24 @@ const (
 
 	StatusQueued    = store.StatusQueued
 	StatusScheduled = store.StatusScheduled
+	StatusSending   = store.StatusSending
 	StatusSent      = store.StatusSent
 	StatusDelivered = store.StatusDelivered
+	StatusRead      = store.StatusRead
 	StatusFailed    = store.StatusFailed
 	StatusBlocked   = store.StatusBlocked
 )
 
 var (
-	ErrInvalidPhone      = phone.ErrInvalidKenyanPhone
-	ErrRecipientOptedOut = compliance.ErrRecipientOptedOut
-	ErrQuietHoursBlocked = compliance.ErrQuietHoursBlocked
-	ErrRateLimitExceeded = compliance.ErrRateLimitExceeded
-	ErrNotFound          = store.ErrNotFound
+	ErrInvalidPhone        = phone.ErrInvalidKenyanPhone
+	ErrRecipientOptedOut   = compliance.ErrRecipientOptedOut
+	ErrQuietHoursBlocked   = compliance.ErrQuietHoursBlocked
+	ErrRateLimitExceeded   = compliance.ErrRateLimitExceeded
+	ErrNotFound            = store.ErrNotFound
+	ErrInvalidRequest      = engine.ErrInvalidRequest
+	ErrIdempotencyConflict = engine.ErrIdempotencyConflict
+	ErrPersistence         = engine.ErrPersistence
+	ErrReceiptPending      = engine.ErrReceiptPending
 )
 
 // Phone is a normalized Kenyan mobile number.
@@ -179,6 +185,7 @@ func AllRoutes() []routes.RouteSpec { return routes.AllRoutes() }
 // SendOptions is the high-level input to Client.Send / SendMessage.
 type SendOptions struct {
 	Tenant         string
+	ActorID        string // Trusted application identity to record in the audit trail
 	To             string
 	Channel        Channel
 	Fallback       []Channel
@@ -206,7 +213,7 @@ func (o SendOptions) request() engine.SendRequest {
 	return engine.SendRequest{
 		TenantID: tenant, Recipient: o.To, Channel: ch, FallbackChannels: o.Fallback,
 		Category: o.Category, Locale: o.Locale, TemplateCode: o.Template, Vars: o.Vars,
-		Subject: o.Subject, Body: o.Body, IdempotencyKey: strings.TrimSpace(o.IdempotencyKey),
+		Subject: o.Subject, Body: o.Body, IdempotencyKey: strings.TrimSpace(o.IdempotencyKey), ActorID: o.ActorID,
 		ScheduleAt: o.ScheduleAt, DeferOnQuietHours: o.DeferQuiet, Metadata: o.Metadata,
 	}
 }
@@ -217,42 +224,53 @@ type Option func(*config)
 type config struct {
 	notifyCfg     notify.Config
 	skipMigration bool
+	err           error
 }
 
 // WithSQL uses a dedicated SQL database. Dialect accepts postgres/mysql/sqlite
 // (and common aliases such as postgresql, mariadb, sqlite3).
 func WithSQL(dialect, dsn string) Option {
-	return func(c *config) { c.notifyCfg.Dialect, c.notifyCfg.DSN = sqlstore.Dialect(dialect), dsn }
+	return func(c *config) {
+		if strings.TrimSpace(dsn) == "" {
+			c.err = errors.Join(c.err, errors.New("notification database DSN is required"))
+			return
+		}
+		c.notifyCfg.Dialect, c.notifyCfg.DSN = sqlstore.Dialect(dialect), dsn
+	}
 }
 
 // WithSharedDB reuses an application-owned *sql.DB; the dialect is auto-detected
 // from the driver and the caller's DB is never closed (TablePrefix defaults to kn_).
 func WithSharedDB(db *stdsql.DB) Option {
-	return func(c *config) { c.notifyCfg.SharedSQLDB = db }
+	return func(c *config) {
+		if db == nil {
+			c.err = errors.Join(c.err, errors.New("shared database is nil"))
+			return
+		}
+		c.notifyCfg.SharedSQLDB = db
+	}
 }
 
-// WithStore supplies a custom store implementation (SQL, NoSQL or a test double).
+// WithStore supplies a custom store. The client closes it after use.
 func WithStore(st store.Store) Option {
-	return func(c *config) { c.notifyCfg.Store = st }
+	return func(c *config) {
+		if st == nil {
+			c.err = errors.Join(c.err, errors.New("custom store is nil"))
+			return
+		}
+		c.notifyCfg.Store = st
+	}
 }
 
 // WithProvider registers a transport; multiple calls add providers in priority order.
 func WithProvider(p provider.Provider) Option {
-	return func(c *config) {
-		if p != nil {
-			c.notifyCfg.Providers = append(c.notifyCfg.Providers, p)
-		}
-	}
+	return WithProviders(p)
 }
 
 // WithProviders registers several transports at once.
 func WithProviders(ps ...provider.Provider) Option {
 	return func(c *config) {
-		for _, p := range ps {
-			if p != nil {
-				c.notifyCfg.Providers = append(c.notifyCfg.Providers, p)
-			}
-		}
+		c.notifyCfg.Providers = append(c.notifyCfg.Providers, ps...)
 	}
 }
 
@@ -289,6 +307,10 @@ func WithSchema(name string) Option {
 // WithAuditDB stores the tamper-evident audit chain in a separate database.
 func WithAuditDB(dialect, dsn string) Option {
 	return func(c *config) {
+		if strings.TrimSpace(dsn) == "" {
+			c.err = errors.Join(c.err, errors.New("audit database DSN is required"))
+			return
+		}
 		c.notifyCfg.AuditDBDialect, c.notifyCfg.AuditDBDSN = sqlstore.Dialect(dialect), dsn
 	}
 }
@@ -358,10 +380,10 @@ func validateSendOptions(o *SendOptions) error {
 		normalized := Channel(strings.ToLower(strings.TrimSpace(string(o.Channel))))
 		if !oneOfChannel(normalized) {
 			if hint := provider.SuggestNearest(string(normalized), validChannels); hint != "" {
-				return fmt.Errorf("kenyanotify: unknown channel %q; did you mean %q? (valid: %s)",
-					o.Channel, hint, strings.Join(validChannels, ", "))
+				return fmt.Errorf("%w: unknown channel %q; did you mean %q? (valid: %s)",
+					ErrInvalidRequest, o.Channel, hint, strings.Join(validChannels, ", "))
 			}
-			return fmt.Errorf("kenyanotify: unknown channel %q (valid: %s)", o.Channel, strings.Join(validChannels, ", "))
+			return fmt.Errorf("%w: unknown channel %q (valid: %s)", ErrInvalidRequest, o.Channel, strings.Join(validChannels, ", "))
 		}
 		o.Channel = normalized
 	}
@@ -370,35 +392,16 @@ func validateSendOptions(o *SendOptions) error {
 		if !oneOf(string(cat), validCategories) {
 			hint := provider.SuggestNearest(string(cat), validCategories)
 			if hint != "" {
-				return fmt.Errorf("kenyanotify: unknown category %q; did you mean %q?", o.Category, hint)
+				return fmt.Errorf("%w: unknown category %q; did you mean %q?", ErrInvalidRequest, o.Category, hint)
 			}
-			return fmt.Errorf("kenyanotify: unknown category %q (valid: %s)", o.Category, strings.Join(validCategories, ", "))
+			return fmt.Errorf("%w: unknown category %q (valid: %s)", ErrInvalidRequest, o.Category, strings.Join(validCategories, ", "))
 		}
 		o.Category = cat
 	}
 	for _, ch := range o.Fallback {
 		c := Channel(strings.ToLower(strings.TrimSpace(string(ch))))
 		if !oneOfChannel(c) {
-			return fmt.Errorf("kenyanotify: unknown fallback channel %q (valid: %s)", ch, strings.Join(validChannels, ", "))
-		}
-	}
-	ch := o.Channel
-	if ch == "" {
-		ch = ChannelSMS
-	}
-	recipient := strings.TrimSpace(o.To)
-	switch ch {
-	case ChannelSMS, ChannelWhatsApp:
-		if _, _, _, err := phone.Normalize(recipient); err != nil {
-			return fmt.Errorf("kenyanotify: invalid %s recipient %q: %w", ch, Mask(recipient), err)
-		}
-	case ChannelEmail:
-		if !strings.Contains(recipient, "@") {
-			return fmt.Errorf("kenyanotify: invalid email recipient (expected name@example.co.ke)")
-		}
-	case ChannelPush:
-		if recipient == "" {
-			return fmt.Errorf("kenyanotify: push recipient (device token) is required")
+			return fmt.Errorf("%w: unknown fallback channel %q (valid: %s)", ErrInvalidRequest, ch, strings.Join(validChannels, ", "))
 		}
 	}
 	return nil
@@ -425,14 +428,27 @@ func oneOf(v string, allowed []string) bool {
 // New constructs a Client. With no options it uses an isolated in-memory store
 // and sandbox mock providers, making it safe for demos and tests.
 func New(opts ...Option) (*Client, error) {
+	return NewContext(context.Background(), opts...)
+}
+
+// NewContext constructs a Client with a context for setup. The returned client
+// uses the caller's context for each later operation.
+func NewContext(ctx context.Context, opts ...Option) (*Client, error) {
+	ctx = safeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var c config
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&c)
 		}
 	}
+	if c.err != nil {
+		return nil, c.err
+	}
 	c.notifyCfg.AutoMigrate = !c.skipMigration
-	hub, err := notify.New(c.notifyCfg)
+	hub, err := notify.NewContext(ctx, c.notifyCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -568,29 +584,32 @@ func (c *Client) Close() error {
 }
 
 var (
-	defaultOnce   sync.Once
+	defaultMu     sync.Mutex
 	defaultClient *Client
-	defaultErr    error
 )
 
 // Default returns a lazily created, process-wide in-memory Client.
 func Default() (*Client, error) {
-	defaultOnce.Do(func() {
-		defaultClient, defaultErr = New()
-	})
-	return defaultClient, defaultErr
+	defaultMu.Lock()
+	defer defaultMu.Unlock()
+	if defaultClient == nil {
+		client, err := New()
+		if err != nil {
+			return nil, err
+		}
+		defaultClient = client
+	}
+	return defaultClient, nil
 }
 
 // ResetDefault closes and discards the process-wide default Client. Useful in
 // tests that require isolation.
 func ResetDefault() error {
-	var err error
-	defaultOnce = sync.Once{}
-	if defaultClient != nil {
-		err = defaultClient.Close()
-		defaultClient, defaultErr = nil, nil
-	}
-	return err
+	defaultMu.Lock()
+	client := defaultClient
+	defaultClient = nil
+	defaultMu.Unlock()
+	return client.Close()
 }
 
 // Send sends a plain-text SMS with the process-wide in-memory Client.

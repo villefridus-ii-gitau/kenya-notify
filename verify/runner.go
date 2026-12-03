@@ -16,11 +16,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/notify"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/routes"
-	"github.com/kenya-notify/kenya-notify/store"
-	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-notify/notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/routes"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-notify/store/sql"
 )
 
 // CheckResult captures a single verification check result.

@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 func TestHTTPProvidersAndWebhooks(t *testing.T) {

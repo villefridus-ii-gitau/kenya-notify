@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-notify/kenya-notify/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-notify/store/nosql"
 )
 
 func TestSMSSegmentsForExtendedCharactersAndEmoji(t *testing.T) {

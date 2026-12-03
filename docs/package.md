@@ -6,7 +6,7 @@ tutorial first, read [getting started](getting-started.md).
 Import the library once:
 
 ```go
-import kenyanotify "github.com/kenya-notify/kenya-notify"
+import kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 ```
 
 ## 1. Helpers you can use without any setup

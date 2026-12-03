@@ -6,12 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/audit"
-	"github.com/kenya-notify/kenya-notify/compliance"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/store"
-	"github.com/kenya-notify/kenya-notify/store/nosql"
-	"github.com/kenya-notify/kenya-notify/templates"
+	"github.com/villefridus-ii-gitau/kenya-notify/audit"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-notify/templates"
 )
 
 func TestNilContextIsSafe(t *testing.T) {

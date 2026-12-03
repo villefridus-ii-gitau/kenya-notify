@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/kenya-notify/kenya-notify/provider"
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	sdk "github.com/villefridus-ii-gitau/kenya-notify/sdk/go"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 func main() {

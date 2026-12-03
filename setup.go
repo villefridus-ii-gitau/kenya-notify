@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kenya-notify/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
 )
 
 // WhatsAppSetup is the only primary-channel credential set most applications

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 func TestKenyanSMSProviders(t *testing.T) {

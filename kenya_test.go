@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	kn "github.com/kenya-notify/kenya-notify"
-	"github.com/kenya-notify/kenya-notify/compliance"
+	kn "github.com/villefridus-ii-gitau/kenya-notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
 )
 
 func TestStatelessHelpers(t *testing.T) {

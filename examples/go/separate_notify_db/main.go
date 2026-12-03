@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
-	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers"
+	sdk "github.com/villefridus-ii-gitau/kenya-notify/sdk/go"
+	_ "github.com/villefridus-ii-gitau/kenya-notify/store/sql/drivers"
 )
 
 func main() {

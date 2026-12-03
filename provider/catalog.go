@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // CatalogEntry describes a selectable transport. It powers discovery and

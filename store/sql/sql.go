@@ -25,10 +25,10 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/store"
-	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers" // auto-register pg/mysql/sqlite drivers
 	"github.com/lib/pq"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	_ "github.com/villefridus-ii-gitau/kenya-notify/store/sql/drivers" // auto-register pg/mysql/sqlite drivers
 	"modernc.org/sqlite"
 )
 

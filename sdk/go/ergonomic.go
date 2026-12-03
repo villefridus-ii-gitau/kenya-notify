@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"time"
 
-	kn "github.com/kenya-notify/kenya-notify"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/store"
+	kn "github.com/villefridus-ii-gitau/kenya-notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 type (

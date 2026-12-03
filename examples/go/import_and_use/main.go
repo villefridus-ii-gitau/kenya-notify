@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 
-	kenyanotify "github.com/kenya-notify/kenya-notify"
+	kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 )
 
 func main() {

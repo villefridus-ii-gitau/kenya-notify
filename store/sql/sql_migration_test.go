@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
-	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-notify/store/sql"
 )
 
 func TestLegacySchemaUpgradeAndIndexedQueries(t *testing.T) {

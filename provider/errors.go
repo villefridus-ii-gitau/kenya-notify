@@ -7,8 +7,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/kenya-notify/kenya-notify/redaction"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/redaction"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // ErrorCode is a stable, machine-readable classification of a provider failure.

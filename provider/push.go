@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // PushConfig configures an FCM HTTP v1 compatible push relay.

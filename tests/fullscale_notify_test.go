@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/api"
-	"github.com/kenya-notify/kenya-notify/compliance"
-	"github.com/kenya-notify/kenya-notify/engine"
-	"github.com/kenya-notify/kenya-notify/notify"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/store"
-	sqlstore "github.com/kenya-notify/kenya-notify/store/sql"
-	_ "github.com/kenya-notify/kenya-notify/store/sql/drivers"
-	"github.com/kenya-notify/kenya-notify/verify"
+	"github.com/villefridus-ii-gitau/kenya-notify/api"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
+	"github.com/villefridus-ii-gitau/kenya-notify/engine"
+	"github.com/villefridus-ii-gitau/kenya-notify/notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	sqlstore "github.com/villefridus-ii-gitau/kenya-notify/store/sql"
+	_ "github.com/villefridus-ii-gitau/kenya-notify/store/sql/drivers"
+	"github.com/villefridus-ii-gitau/kenya-notify/verify"
 )
 
 func TestFullScaleMultiDatabaseKenyaNotify(t *testing.T) {

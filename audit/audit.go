@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/internal/id"
-	"github.com/kenya-notify/kenya-notify/redaction"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/internal/id"
+	"github.com/villefridus-ii-gitau/kenya-notify/redaction"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // Event describes an auditable notification action before redaction & hashing.

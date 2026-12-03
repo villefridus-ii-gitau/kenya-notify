@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // EmailConfig configures either an HTTP email relay (Resend/Postmark/SES relay) or SMTP server.

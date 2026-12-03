@@ -12,7 +12,7 @@ There are two different ways to use this project:
 ## Go
 
 ```bash
-go get github.com/kenya-notify/kenya-notify
+go get github.com/villefridus-ii-gitau/kenya-notify
 ```
 
 ```go
@@ -22,7 +22,7 @@ import (
     "context"
     "fmt"
 
-    kenyanotify "github.com/kenya-notify/kenya-notify"
+    kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 )
 
 func main() {
@@ -38,7 +38,7 @@ func main() {
 
 For real messages use `QuickStart` with your keys — see
 [getting started](getting-started.md). The alternative import path
-`github.com/kenya-notify/kenya-notify/sdk/go` mirrors the same API if your
+`github.com/villefridus-ii-gitau/kenya-notify/sdk/go` mirrors the same API if your
 project already uses it.
 
 Go examples:

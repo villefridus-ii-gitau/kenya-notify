@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // CollectionStore is a minimal document interface for MongoDB, Redis, or DynamoDB adapters.

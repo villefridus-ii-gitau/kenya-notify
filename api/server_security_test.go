@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kenya-notify/kenya-notify/api"
-	"github.com/kenya-notify/kenya-notify/engine"
-	"github.com/kenya-notify/kenya-notify/notify"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/api"
+	"github.com/villefridus-ii-gitau/kenya-notify/engine"
+	"github.com/villefridus-ii-gitau/kenya-notify/notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 func TestIdempotencyConflictAndPrivateFingerprint(t *testing.T) {

@@ -15,14 +15,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/audit"
-	"github.com/kenya-notify/kenya-notify/compliance"
-	"github.com/kenya-notify/kenya-notify/internal/id"
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/redaction"
-	"github.com/kenya-notify/kenya-notify/store"
-	"github.com/kenya-notify/kenya-notify/templates"
+	"github.com/villefridus-ii-gitau/kenya-notify/audit"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
+	"github.com/villefridus-ii-gitau/kenya-notify/internal/id"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/redaction"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/templates"
 )
 
 var (

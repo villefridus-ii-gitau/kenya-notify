@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // WhatsAppConfig configures Meta WhatsApp Business Cloud API.

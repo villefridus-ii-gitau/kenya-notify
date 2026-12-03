@@ -20,16 +20,16 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/kenya-notify/kenya-notify/compliance"
-	"github.com/kenya-notify/kenya-notify/engine"
-	"github.com/kenya-notify/kenya-notify/notify"
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/provider"
-	"github.com/kenya-notify/kenya-notify/routes"
-	"github.com/kenya-notify/kenya-notify/store"
-	"github.com/kenya-notify/kenya-notify/templates"
-	"github.com/kenya-notify/kenya-notify/ui"
-	"github.com/kenya-notify/kenya-notify/verify"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
+	"github.com/villefridus-ii-gitau/kenya-notify/engine"
+	"github.com/villefridus-ii-gitau/kenya-notify/notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/routes"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/templates"
+	"github.com/villefridus-ii-gitau/kenya-notify/ui"
+	"github.com/villefridus-ii-gitau/kenya-notify/verify"
 )
 
 // DefaultMaxBodyBytes bounds request bodies (webhooks, sends, templates).

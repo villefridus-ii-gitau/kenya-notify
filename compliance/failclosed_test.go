@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
-	"github.com/kenya-notify/kenya-notify/store/nosql"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store/nosql"
 )
 
 type brokenStore struct{ store.Store }

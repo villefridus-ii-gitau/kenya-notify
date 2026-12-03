@@ -6,7 +6,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // DispatchRequest carries normalized message payload passed to a Provider.

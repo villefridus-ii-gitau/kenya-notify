@@ -30,7 +30,7 @@ history and error reporting.
 ## Install
 
 ```bash
-go get github.com/kenya-notify/kenya-notify
+go get github.com/villefridus-ii-gitau/kenya-notify
 ```
 
 Use Go 1.26.11 or later in the 1.26 series, or Go 1.27.4 or later. The sandbox
@@ -50,7 +50,7 @@ import (
     "context"
     "fmt"
 
-    kenyanotify "github.com/kenya-notify/kenya-notify"
+    kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 )
 
 func main() {

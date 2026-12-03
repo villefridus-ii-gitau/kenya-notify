@@ -6,8 +6,8 @@ package sdk
 import (
 	"context"
 
-	kn "github.com/kenya-notify/kenya-notify"
-	"github.com/kenya-notify/kenya-notify/provider"
+	kn "github.com/villefridus-ii-gitau/kenya-notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
 )
 
 type (

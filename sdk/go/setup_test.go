@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
+	sdk "github.com/villefridus-ii-gitau/kenya-notify/sdk/go"
 )
 
 func TestSDKQuickStart(t *testing.T) {

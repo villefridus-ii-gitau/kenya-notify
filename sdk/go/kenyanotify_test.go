@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
-	"github.com/kenya-notify/kenya-notify/verify"
+	sdk "github.com/villefridus-ii-gitau/kenya-notify/sdk/go"
+	"github.com/villefridus-ii-gitau/kenya-notify/verify"
 )
 
 func TestKenyaNotifyGoSDK(t *testing.T) {

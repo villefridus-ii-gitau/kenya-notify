@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/phone"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // AfricasTalkingConfig configures Africa's Talking SMS API (production or sandbox).

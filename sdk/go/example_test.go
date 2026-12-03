@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	sdk "github.com/kenya-notify/kenya-notify/sdk/go"
+	sdk "github.com/villefridus-ii-gitau/kenya-notify/sdk/go"
 )
 
 func ExampleNewHub() {

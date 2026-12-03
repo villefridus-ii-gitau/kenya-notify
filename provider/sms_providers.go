@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // SMSConfig is the common credential/configuration set for the named SMS

@@ -20,7 +20,7 @@ Use a patched Go release, at least 1.26.11 in the 1.26 series or 1.27.4 in
 the 1.27 series. From your project folder, install the library.
 
 ```bash
-go get github.com/kenya-notify/kenya-notify
+go get github.com/villefridus-ii-gitau/kenya-notify
 ```
 
 ## 2. Practise with the sandbox (no keys needed)
@@ -37,7 +37,7 @@ import (
     "fmt"
     "log"
 
-    kenyanotify "github.com/kenya-notify/kenya-notify"
+    kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 )
 
 func main() {
@@ -146,7 +146,7 @@ import (
     "log"
     "os"
 
-    kenyanotify "github.com/kenya-notify/kenya-notify"
+    kenyanotify "github.com/villefridus-ii-gitau/kenya-notify"
 )
 
 func main() {

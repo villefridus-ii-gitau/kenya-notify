@@ -11,8 +11,8 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/internal/id"
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/internal/id"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // Registry stores and renders bilingual notification templates.

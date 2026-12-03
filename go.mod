@@ -1,4 +1,4 @@
-module github.com/kenya-notify/kenya-notify
+module github.com/villefridus-ii-gitau/kenya-notify
 
 go 1.26.11
 

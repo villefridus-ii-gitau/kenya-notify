@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kenya-notify/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
 // TwilioConfig configures Twilio Programmable SMS.

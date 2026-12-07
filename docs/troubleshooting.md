@@ -20,6 +20,28 @@ All setup problems are returned together as `*kenyanotify.SetupError`, so fix
 the whole list at once. Keys are case-insensitive: `api_key`, `apiKey` and
 `APIKEY` all work.
 
+## Common mistakes the library catches for you
+
+These used to fail silently or as confusing upstream errors; they are now
+validated up front with a message naming the exact problem:
+
+| Mistake | What happens now |
+| --- | --- |
+| Template variable typo (`cod` instead of `code` in `Vars`) | Send/render fails naming the missing variable. Nothing is delivered with `<no value>` in it. |
+| Template syntax error | Rejected when the template is saved (`Upsert`), not at send time. |
+| `Body` and `Template` both set in one send | Error: provide either, not both. |
+| Phone written `0712.345.678`, `00254712345678`, `+254 712 345 678` | Accepted and normalized (01x ranges included). `++254...` is rejected. |
+| Locale written `swahili`, `en-US`, `SW_KE` | Normalized to `sw`/`en` before rendering. |
+| Credential keys `apiToken`, `from_address`, `api_url`, split `smtp_host`+`smtp_port` | Accepted as the obvious intended credential. |
+| Empty-string credential values | Treated as absent (unset-env pattern); an empty key name is an explicit error. |
+| Whitespace inside a Meta token, non-numeric WhatsApp phone-number ID, `BaseURL` already ending in `/messages` | Setup/config error naming the likely copy-paste problem. |
+| HTTP JSON field typo (`recipent`) | HTTP 400 naming the unknown field instead of a missing-recipient error later. |
+| Typoed `?channel=smss` / `?status=deliverd` query values | HTTP 400 with a did-you-mean suggestion instead of an empty list. |
+| Webhook status typo (`deliverd`) on generic/flat WhatsApp webhooks | HTTP 400 with a suggestion instead of a silently ignored 200. |
+| Sending after `Close()` | Clear `client is closed` error instead of silently messaging into a closed store. |
+| A custom provider whose `Send` panics | Recorded as a failed attempt; fallback providers still deliver. |
+| CLI typo (`kenya-notify sned`), stray positional args, `--channel smss` | Suggestion / explicit rejection instead of running with empty values. |
+
 ## Send errors
 
 | Message / status | Meaning | Fix |

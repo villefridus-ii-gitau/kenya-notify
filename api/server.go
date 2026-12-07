@@ -149,8 +149,8 @@ func registerMount(mux *http.ServeMux, pattern string, handler http.Handler) (er
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.Hub == nil {
-		writeError(w, http.StatusInternalServerError, "kenya-notify: server has no hub")
+	if s == nil || s.Hub == nil || s.handler == nil {
+		writeError(w, http.StatusInternalServerError, "kenya-notify: server has no hub (construct it with api.NewServer or Mount)")
 		return
 	}
 	s.handler.ServeHTTP(w, r)
@@ -258,11 +258,52 @@ func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any, all
 	if len(raw) == 0 && allowEmpty {
 		return true
 	}
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, dst) != nil {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		writeError(w, http.StatusBadRequest, "expected a valid JSON object")
 		return false
 	}
+	// Strict decoding: a misspelled field name ("recipent") is reported by
+	// name instead of being silently dropped and surfacing later as a
+	// confusing missing-recipient error.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, decodeErrorMessage(err))
+		return false
+	}
+	if dec.More() {
+		writeError(w, http.StatusBadRequest, "expected a single JSON object")
+		return false
+	}
 	return true
+}
+
+func decodeErrorMessage(err error) string {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			return fmt.Sprintf("invalid value type for field %q", typeErr.Field)
+		}
+		return "invalid JSON value type"
+	}
+	if strings.HasPrefix(err.Error(), "json: unknown field ") {
+		return err.Error()
+	}
+	return "expected a valid JSON object"
+}
+
+var (
+	validChannelsAPI   = []string{"sms", "whatsapp", "email", "push"}
+	validCategoriesAPI = []string{"transactional", "service", "marketing", "emergency"}
+	validStatusesAPI   = []string{"queued", "scheduled", "sending", "sent", "delivered", "read", "failed", "blocked"}
+)
+
+// unknownQueryValue builds a 400 message for a typoed enum query parameter.
+func unknownQueryValue(kind, value string, valid []string) string {
+	if hint := provider.SuggestNearest(value, valid); hint != "" {
+		return fmt.Sprintf("unknown %s %q; did you mean %q? (valid: %s)", kind, value, hint, strings.Join(valid, ", "))
+	}
+	return fmt.Sprintf("unknown %s %q (valid: %s)", kind, value, strings.Join(valid, ", "))
 }
 
 // verifyWebhook checks the HMAC-SHA256 shared secret on raw body bytes.
@@ -343,7 +384,31 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		f.Recipient, f.Channel, f.Status = q.Get("recipient"), store.Channel(q.Get("channel")), store.MessageStatus(q.Get("status"))
+		f.Recipient = q.Get("recipient")
+		if raw := strings.TrimSpace(q.Get("channel")); raw != "" {
+			ch := store.Channel(strings.ToLower(raw))
+			if !ch.Valid() {
+				writeError(w, http.StatusBadRequest, unknownQueryValue("channel", raw, validChannelsAPI))
+				return
+			}
+			f.Channel = ch
+		}
+		if raw := strings.TrimSpace(q.Get("status")); raw != "" {
+			st := store.MessageStatus(strings.ToLower(raw))
+			if !validStatus(st) {
+				writeError(w, http.StatusBadRequest, unknownQueryValue("status", raw, validStatusesAPI))
+				return
+			}
+			f.Status = st
+		}
+		if raw := strings.TrimSpace(q.Get("category")); raw != "" {
+			cat := store.Category(strings.ToLower(raw))
+			if !cat.Valid() {
+				writeError(w, http.StatusBadRequest, unknownQueryValue("category", raw, validCategoriesAPI))
+				return
+			}
+			f.Category = cat
+		}
 		list, err := s.Hub.Store.ListMessages(r.Context(), f)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal storage or service error")
@@ -367,6 +432,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "internal storage or service error")
 				return
 			case errors.Is(err, engine.ErrInvalidRequest), errors.Is(err, store.ErrNotFound),
+				errors.Is(err, templates.ErrInvalidTemplate),
 				errors.Is(err, compliance.ErrRecipientOptedOut),
 				errors.Is(err, compliance.ErrQuietHoursBlocked),
 				errors.Is(err, phone.ErrInvalidKenyanPhone):
@@ -415,7 +481,13 @@ func (s *Server) handleProcessScheduled(w http.ResponseWriter, r *http.Request) 
 	if !s.decodeJSON(w, r, &body, true) {
 		return
 	}
-	n, err := s.Hub.Engine.ProcessScheduled(r.Context(), body.TenantID, time.Now().UTC())
+	// An empty tenant would flush scheduled messages for every tenant;
+	// require an explicit one so a forgotten field cannot fan out.
+	if strings.TrimSpace(body.TenantID) == "" {
+		writeError(w, http.StatusBadRequest, "tenant_id is required")
+		return
+	}
+	n, err := s.Hub.Engine.ProcessScheduled(r.Context(), strings.TrimSpace(body.TenantID), time.Now().UTC())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal storage or service error")
 		return
@@ -511,7 +583,14 @@ func (s *Server) handleTemplatesRender(w http.ResponseWriter, r *http.Request) {
 	}
 	subj, txt, usedLoc, cat, err := s.Hub.Templates.Render(r.Context(), body.TenantID, body.Code, body.Locale, body.Vars)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, templates.ErrInvalidTemplate):
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "could not render template")
+		}
 		return
 	}
 	segs, enc, cost := templates.CalculateSMSSegments(txt)
@@ -561,7 +640,18 @@ func (s *Server) handleOptOuts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOptOutCheck(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	opted, rec, err := s.Hub.Guard.IsOptedOut(r.Context(), q.Get("tenant_id"), q.Get("recipient"), q.Get("channel"))
+	tenantID := strings.TrimSpace(q.Get("tenant_id"))
+	recipient := strings.TrimSpace(q.Get("recipient"))
+	channel := strings.ToLower(strings.TrimSpace(q.Get("channel")))
+	if tenantID == "" || recipient == "" {
+		writeError(w, http.StatusBadRequest, "tenant_id and recipient are required")
+		return
+	}
+	if channel != "" && channel != "all" && !store.Channel(channel).Valid() {
+		writeError(w, http.StatusBadRequest, unknownQueryValue("channel", q.Get("channel"), validChannelsAPI))
+		return
+	}
+	opted, rec, err := s.Hub.Guard.IsOptedOut(r.Context(), tenantID, recipient, channel)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal storage or service error")
 		return
@@ -670,9 +760,14 @@ func (s *Server) handleWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	msgStatus := store.MessageStatus(strings.ToLower(strings.TrimSpace(body.Status)))
+	if msgStatus != "" && !validStatus(msgStatus) {
+		writeError(w, http.StatusBadRequest, unknownQueryValue("status", body.Status, validStatusesAPI))
+		return
+	}
 	s.ingestWebhook(w, r, s.webhookTenant, &provider.DeliveryReport{
 		Provider: "whatsapp_cloud", ProviderMessageID: body.ProviderMessageID,
-		Status: store.MessageStatus(body.Status), Recipient: body.Recipient, InboundText: body.Text,
+		Status: msgStatus, Recipient: body.Recipient, InboundText: body.Text,
 		OccurredAt: time.Now().UTC(),
 	})
 }
@@ -713,9 +808,14 @@ func (s *Server) handleGenericWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "webhook requires tenant_id and provider")
 		return
 	}
+	msgStatus := store.MessageStatus(strings.ToLower(strings.TrimSpace(body.Status)))
+	if msgStatus != "" && !validStatus(msgStatus) {
+		writeError(w, http.StatusBadRequest, unknownQueryValue("status", body.Status, validStatusesAPI))
+		return
+	}
 	s.ingestWebhook(w, r, body.TenantID, &provider.DeliveryReport{
 		Provider: body.Provider, ProviderMessageID: body.ProviderMessageID,
-		Status: store.MessageStatus(body.Status), Recipient: body.Recipient,
+		Status: msgStatus, Recipient: body.Recipient,
 		InboundText: body.InboundText, FailureReason: body.FailureReason, OccurredAt: time.Now().UTC(),
 	})
 }
@@ -826,6 +926,16 @@ func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 		resp["suggestion"] = sug
 	}
 	writeJSON(w, http.StatusNotFound, resp)
+}
+
+func validStatus(st store.MessageStatus) bool {
+	switch st {
+	case store.StatusQueued, store.StatusScheduled, store.StatusSending, store.StatusSent,
+		store.StatusDelivered, store.StatusRead, store.StatusFailed, store.StatusBlocked:
+		return true
+	default:
+		return false
+	}
 }
 
 func pageFilter(w http.ResponseWriter, q url.Values) (store.Filter, bool) {

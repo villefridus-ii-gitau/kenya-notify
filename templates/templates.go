@@ -324,11 +324,11 @@ func execTmpl(name, src string, vars map[string]any) (string, error) {
 	// message containing "<no value>".
 	t, err := template.New(name).Option("missingkey=error").Parse(src)
 	if err != nil {
-		return "", fmt.Errorf("parsing %s template: %w", name, err)
+		return "", fmt.Errorf("%w: parsing %s template: %w", ErrInvalidTemplate, name, err)
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, vars); err != nil {
-		return "", fmt.Errorf("executing %s template: %w", name, err)
+		return "", fmt.Errorf("%w: executing %s template: %w", ErrInvalidTemplate, name, err)
 	}
 	return buf.String(), nil
 }

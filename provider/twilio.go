@@ -136,7 +136,7 @@ func twilioErrorCode(code any) ErrorCode {
 
 // ParseTwilioWebhook normalizes a Twilio status-callback POST into a DeliveryReport.
 func ParseTwilioWebhook(form url.Values) *DeliveryReport {
-	status := strings.ToLower(form.Get("MessageStatus"))
+	status := strings.ToLower(formGetCI(form, "MessageStatus"))
 	st := store.MessageStatus(status)
 	switch status {
 	case "delivered":
@@ -152,12 +152,12 @@ func ParseTwilioWebhook(form url.Values) *DeliveryReport {
 			raw[k] = v[0]
 		}
 	}
-	errMsg := form.Get("ErrorMessage")
-	if errMsg == "" && form.Get("ErrorCode") != "" {
-		errMsg = "Twilio error " + form.Get("ErrorCode")
+	errMsg := formGetCI(form, "ErrorMessage")
+	if errMsg == "" && formGetCI(form, "ErrorCode") != "" {
+		errMsg = "Twilio error " + formGetCI(form, "ErrorCode")
 	}
 	return &DeliveryReport{
-		Provider: "twilio", ProviderMessageID: form.Get("MessageSid"), Status: st,
-		Recipient: form.Get("To"), FailureReason: errMsg, OccurredAt: time.Now().UTC(), Raw: raw,
+		Provider: "twilio", ProviderMessageID: formGetCI(form, "MessageSid"), Status: st,
+		Recipient: formGetCI(form, "To"), FailureReason: errMsg, OccurredAt: time.Now().UTC(), Raw: raw,
 	}
 }

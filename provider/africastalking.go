@@ -126,10 +126,24 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 	}, nil
 }
 
+// formGetCI reads a form value case-insensitively, so sandbox/manual
+// webhooks using "PhoneNumber" or "ID" behave like the canonical keys.
+func formGetCI(form url.Values, key string) string {
+	if v := form.Get(key); v != "" {
+		return v
+	}
+	for k, vals := range form {
+		if strings.EqualFold(k, key) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
 // ParseAfricasTalkingWebhook parses both Africa's Talking DLR (id, status, phoneNumber)
 // and inbound two-way SMS webhooks (from, text, id).
 func ParseAfricasTalkingWebhook(form url.Values) *DeliveryReport {
-	statusRaw := strings.ToLower(strings.TrimSpace(form.Get("status")))
+	statusRaw := strings.ToLower(strings.TrimSpace(formGetCI(form, "status")))
 	var st store.MessageStatus
 	var failReason string
 	switch statusRaw {
@@ -139,7 +153,7 @@ func ParseAfricasTalkingWebhook(form url.Values) *DeliveryReport {
 		st = store.StatusDelivered
 	case "failed", "rejected", "expired":
 		st = store.StatusFailed
-		failReason = form.Get("failureReason")
+		failReason = formGetCI(form, "failureReason")
 	}
 	raw := map[string]any{}
 	for k, v := range form {
@@ -147,16 +161,16 @@ func ParseAfricasTalkingWebhook(form url.Values) *DeliveryReport {
 			raw[k] = v[0]
 		}
 	}
-	recipient := form.Get("phoneNumber")
+	recipient := formGetCI(form, "phoneNumber")
 	if recipient == "" {
-		recipient = form.Get("from")
+		recipient = formGetCI(form, "from")
 	}
 	return &DeliveryReport{
 		Provider:          "africastalking",
-		ProviderMessageID: form.Get("id"),
+		ProviderMessageID: formGetCI(form, "id"),
 		Status:            st,
 		Recipient:         recipient,
-		InboundText:       form.Get("text"),
+		InboundText:       formGetCI(form, "text"),
 		FailureReason:     failReason,
 		OccurredAt:        time.Now().UTC(),
 		Raw:               raw,

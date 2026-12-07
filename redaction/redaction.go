@@ -70,11 +70,29 @@ func normalizeKey(k string) string {
 func RedactString(s string) string {
 	out := reJWT.ReplaceAllString(s, "[REDACTED_TOKEN]")
 	out = reBearer.ReplaceAllString(out, "${1}[REDACTED]")
-	out = reEmail.ReplaceAllString(out, "[REDACTED_EMAIL]")
-	out = reKEPhone.ReplaceAllString(out, "[REDACTED_PHONE]")
+	out = replaceRepeated(reEmail, "[REDACTED_EMAIL]", out)
+	out = replaceRepeated(reKEPhone, "[REDACTED_PHONE]", out)
 	out = reKRAPIN.ReplaceAllString(out, "[REDACTED_KRA_PIN]")
-	out = reKenID.ReplaceAllString(out, "[REDACTED_ID]")
+	out = replaceRepeated(reKenID, "[REDACTED_ID]", out)
 	return out
+}
+
+// replaceRepeated applies a replacement until the pattern no longer
+// matches (capped). A single ReplaceAll pass is non-overlapping, so in a
+// long digit string (or two numbers written back-to-back) redacting the
+// first match can leave an overlapping second match in the remainder —
+// found by fuzzing. Each pass strictly removes matched characters while
+// the replacement text contains none of the pattern's digits/symbols, so
+// this terminates; the cap is a belt-and-braces bound for adversarial
+// megabyte-sized digit soup.
+func replaceRepeated(re *regexp.Regexp, repl, s string) string {
+	for range 32 {
+		if !re.MatchString(s) {
+			return s
+		}
+		s = re.ReplaceAllString(s, repl)
+	}
+	return s
 }
 
 // maxRedactDepth bounds recursion so a cyclic or absurdly nested value

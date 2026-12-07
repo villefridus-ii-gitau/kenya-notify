@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/mail"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/villefridus-ii-gitau/kenya-notify/audit"
 	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
@@ -116,8 +118,35 @@ func (k *keyedLocks) lock(ctx context.Context, key string) (func(), error) {
 	}
 }
 
+// maxBodyBytes bounds a single message body. The HTTP API already caps
+// request bodies at 1 MiB; applying the same bound in the engine stops a
+// direct Go caller from accidentally sending (and paying for) a multi-MB
+// "message" built from the wrong variable.
+const maxBodyBytes = 1 << 20
+
+var (
+	validChannelNames  = []string{"sms", "whatsapp", "email", "push"}
+	validCategoryNames = []string{"transactional", "service", "marketing", "emergency"}
+)
+
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	value := reflect.ValueOf(v)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
 // New constructs a notification delivery Engine.
 func New(st store.Store, tpl *templates.Registry, guard *compliance.Guard, aud *audit.Logger, clock func() time.Time) *Engine {
+	if isNilValue(st) {
+		st = nil
+	}
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -144,14 +173,55 @@ func New(st store.Store, tpl *templates.Registry, guard *compliance.Guard, aud *
 }
 
 // RegisterProvider attaches p to handle p.Channel() dispatches in priority order.
+// A nil provider, a provider whose Channel() panics, or one reporting an
+// unsupported channel is ignored (and logged) instead of crashing the host
+// application or silently sitting unreachable in the routing table.
 func (e *Engine) RegisterProvider(p provider.Provider) {
-	if p == nil {
+	if e == nil || isNilValue(p) {
+		return
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("kenya-notify: ignoring provider that panicked during registration", "panic", rec)
+		}
+	}()
+	ch := p.Channel()
+	if !ch.Valid() {
+		slog.Error("kenya-notify: ignoring provider with unsupported channel", "provider", safeProviderName(p), "channel", string(ch))
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ch := p.Channel()
+	if e.providers == nil {
+		e.providers = map[store.Channel][]provider.Provider{}
+	}
 	e.providers[ch] = append(e.providers[ch], p)
+}
+
+func safeProviderName(p provider.Provider) (name string) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			name = "unknown"
+		}
+	}()
+	name = p.Name()
+	if name == "" {
+		name = "unknown"
+	}
+	return name
+}
+
+// safeProviderSend converts a panicking provider into an ordinary delivery
+// failure so one buggy transport cannot crash the host application or
+// prevent fallback to a healthy provider.
+func safeProviderSend(ctx context.Context, p provider.Provider, req provider.DispatchRequest) (res *provider.DispatchResult, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = nil
+			err = fmt.Errorf("provider %s panicked during send: %v", safeProviderName(p), rec)
+		}
+	}()
+	return p.Send(ctx, req)
 }
 
 // safeContext keeps a nil caller context from panicking inside an HTTP transport.
@@ -164,6 +234,34 @@ func safeContext(ctx context.Context) context.Context {
 
 func normalizeChannel(ch store.Channel) store.Channel {
 	return store.Channel(strings.ToLower(strings.TrimSpace(string(ch))))
+}
+
+// normalizeLocaleCode maps common locale spellings ("english", "en-US",
+// "swahili", "SW_KE") to en/sw; anything else is lower-cased and left for
+// the template registry's fallback chain.
+func normalizeLocaleCode(locale string) string {
+	loc := strings.ToLower(strings.TrimSpace(locale))
+	if loc == "" {
+		return ""
+	}
+	base := loc
+	if i := strings.IndexAny(loc, "-_"); i >= 0 {
+		base = loc[:i]
+	}
+	switch base {
+	case "en", "eng", "english":
+		return "en"
+	case "sw", "swa", "swahili", "kiswahili":
+		return "sw"
+	}
+	return loc
+}
+
+func unknownValueError(kind, value string, valid []string) error {
+	if hint := provider.SuggestNearest(value, valid); hint != "" {
+		return fmt.Errorf("%w: unknown %s %q; did you mean %q? (valid: %s)", ErrInvalidRequest, kind, value, hint, strings.Join(valid, ", "))
+	}
+	return fmt.Errorf("%w: unknown %s %q (valid: %s)", ErrInvalidRequest, kind, value, strings.Join(valid, ", "))
 }
 
 func normalizeRecipient(ch store.Channel, raw string) (string, string, error) {
@@ -184,6 +282,9 @@ func normalizeRecipient(ch store.Channel, raw string) (string, string, error) {
 	default:
 		if raw == "" {
 			return "", "", fmt.Errorf("%w: %s recipient is required", ErrInvalidRequest, ch)
+		}
+		if len(raw) > 4096 || strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return "", "", fmt.Errorf("%w: invalid %s recipient: device tokens must not contain whitespace (did you paste more than one token?)", ErrInvalidRequest, ch)
 		}
 		return raw, "", nil
 	}
@@ -246,25 +347,28 @@ func replayMessage(existing *store.Message, tenant, key, fingerprint string) (*s
 // its primary channel and any configured fallback channels.
 func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, error) {
 	ctx = safeContext(ctx)
+	if e == nil || isNilValue(e.store) || e.templates == nil || e.guard == nil {
+		return nil, fmt.Errorf("kenyanotify: notification engine is not configured (nil store, templates or guard)")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	req.TenantID = strings.TrimSpace(req.TenantID)
-	if req.TenantID == "" || len(req.TenantID) > 90 || strings.ContainsRune(req.TenantID, 0) {
-		return nil, fmt.Errorf("%w: tenant_id must be 1–90 bytes", ErrInvalidRequest)
+	if req.TenantID == "" || len(req.TenantID) > 90 || strings.ContainsFunc(req.TenantID, unicode.IsControl) {
+		return nil, fmt.Errorf("%w: tenant_id must be 1–90 bytes without control characters", ErrInvalidRequest)
 	}
 	req.Channel = normalizeChannel(req.Channel)
 	if req.Channel == "" {
 		req.Channel = store.ChannelSMS
 	}
 	if !req.Channel.Valid() {
-		return nil, fmt.Errorf("%w: unsupported channel", ErrInvalidRequest)
+		return nil, unknownValueError("channel", string(req.Channel), validChannelNames)
 	}
 	var fallback []store.Channel
 	for _, ch := range req.FallbackChannels {
 		ch = normalizeChannel(ch)
 		if !ch.Valid() {
-			return nil, fmt.Errorf("%w: unsupported fallback channel", ErrInvalidRequest)
+			return nil, unknownValueError("fallback channel", string(ch), validChannelNames)
 		}
 		if ch != req.Channel && !slices.Contains(fallback, ch) {
 			fallback = append(fallback, ch)
@@ -273,24 +377,41 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	req.FallbackChannels = fallback
 	req.Category = store.Category(strings.ToLower(strings.TrimSpace(string(req.Category))))
 	if req.Category != "" && !req.Category.Valid() {
-		return nil, fmt.Errorf("%w: unsupported category", ErrInvalidRequest)
+		return nil, unknownValueError("category", string(req.Category), validCategoryNames)
 	}
 	req.TemplateCode = strings.TrimSpace(req.TemplateCode)
-	req.Locale = strings.ToLower(strings.TrimSpace(req.Locale))
+	req.Locale = normalizeLocaleCode(req.Locale)
 	if req.Locale == "" {
 		req.Locale = "en"
 	}
 	if req.Category == "" && req.TemplateCode == "" {
 		req.Category = store.CategoryTransactional
 	}
-	if len(req.IdempotencyKey) > 255 || strings.ContainsRune(req.IdempotencyKey, 0) {
-		return nil, fmt.Errorf("%w: idempotency_key must be at most 255 bytes", ErrInvalidRequest)
+	// The key is intentionally not trimmed here: records stored by older
+	// versions may carry keys with surrounding spaces, and trimming would
+	// make them unfindable (turning a replay into a duplicate send). The
+	// top-level client trims before calling the engine.
+	if len(req.IdempotencyKey) > 255 || strings.ContainsFunc(req.IdempotencyKey, unicode.IsControl) {
+		return nil, fmt.Errorf("%w: idempotency_key must be at most 255 bytes without control characters", ErrInvalidRequest)
 	}
 	recipient, carrier, err := normalizeRecipient(req.Channel, req.Recipient)
 	if err != nil {
 		return nil, err
 	}
 	req.Recipient = recipient
+	// Vars/Metadata are persisted as JSON; catching an unserializable value
+	// (channel, func, cycle) here yields an actionable request error
+	// instead of an opaque storage failure after validation passed.
+	if req.Vars != nil {
+		if _, err := json.Marshal(req.Vars); err != nil {
+			return nil, fmt.Errorf("%w: vars must be JSON-serializable: %v", ErrInvalidRequest, err)
+		}
+	}
+	if req.Metadata != nil {
+		if _, err := json.Marshal(req.Metadata); err != nil {
+			return nil, fmt.Errorf("%w: metadata must be JSON-serializable: %v", ErrInvalidRequest, err)
+		}
+	}
 	var messageID, fingerprint string
 	if req.IdempotencyKey != "" {
 		fingerprint, err = requestFingerprint(req)
@@ -317,6 +438,9 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	}
 
 	now := e.clock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	var normE164 string
 	if req.Channel == store.ChannelSMS || req.Channel == store.ChannelWhatsApp {
 		normE164 = recipient
@@ -329,6 +453,11 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	if req.TemplateCode != "" {
 		tplSubj, tplBody, usedLoc, tplCat, err := e.templates.Render(ctx, req.TenantID, req.TemplateCode, loc, req.Vars)
 		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				if hint := e.suggestTemplateCode(ctx, req.TenantID, req.TemplateCode); hint != "" {
+					return nil, fmt.Errorf("%w; did you mean %q?", err, hint)
+				}
+			}
 			return nil, err
 		}
 		if subj == "" {
@@ -346,10 +475,13 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		cat = store.CategoryTransactional
 	}
 	if !cat.Valid() {
-		return nil, fmt.Errorf("%w: unsupported template category", ErrInvalidRequest)
+		return nil, unknownValueError("category", string(cat), validCategoryNames)
 	}
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("%w: message body or valid template_code is required", ErrInvalidRequest)
+	}
+	if len(body) > maxBodyBytes {
+		return nil, fmt.Errorf("%w: message body exceeds %d byte limit (%d bytes); send a shorter message or split it", ErrInvalidRequest, maxBodyBytes, len(body))
 	}
 
 	segs, _, cost := templates.CalculateSMSSegments(body)
@@ -413,6 +545,20 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 	}
 
 	return e.dispatchWithFallback(ctx, msg, req.ActorID, now)
+}
+
+func (e *Engine) suggestTemplateCode(ctx context.Context, tenantID, code string) string {
+	list, err := e.store.ListTemplates(ctx, tenantID)
+	if err != nil {
+		return ""
+	}
+	codes := make([]string, 0, len(list))
+	for _, t := range list {
+		if t != nil {
+			codes = append(codes, t.Code)
+		}
+	}
+	return provider.SuggestNearest(code, codes)
 }
 
 func complianceBlocked(err error) bool {
@@ -481,7 +627,7 @@ dispatch:
 				break dispatch
 			}
 			start := time.Now()
-			res, err := p.Send(ctx, provider.DispatchRequest{
+			res, err := safeProviderSend(ctx, p, provider.DispatchRequest{
 				TenantID: msg.TenantID, MessageID: msg.ID, Channel: ch,
 				Recipient: targetRecipient, Subject: msg.Subject, Body: msg.Body,
 				TemplateCode: msg.TemplateCode, Locale: msg.Locale, Metadata: msg.Metadata,
@@ -492,16 +638,21 @@ dispatch:
 				msg.ActiveChannel = ch
 				msg.Provider = res.Provider
 				if msg.Provider == "" {
-					msg.Provider = p.Name()
+					msg.Provider = safeProviderName(p)
 				}
 				msg.ProviderMessageID = res.ProviderMessageID
+				if msg.ProviderMessageID == "" {
+					// A provider that omits its message ID still leaves a
+					// traceable reference tied to our own message ID.
+					msg.ProviderMessageID = "local_" + msg.ID
+				}
 				msg.Status = store.StatusSent
 				msg.SentAt = &sentAt
 				msg.UpdatedAt = sentAt
 				msg.FailureReason = ""
 				msg.Attempts = append(msg.Attempts, store.DeliveryAttempt{
 					AttemptedAt: sentAt, Channel: ch, Provider: msg.Provider,
-					ProviderMessageID: res.ProviderMessageID, Status: "sent", LatencyMs: elapsed,
+					ProviderMessageID: msg.ProviderMessageID, Status: "sent", LatencyMs: elapsed,
 				})
 				return msg, e.finishDispatch(ctx, msg, actorID, "message.sent", "ok", map[string]any{
 					"channel": ch, "provider": msg.Provider, "segments": msg.Segments,
@@ -512,7 +663,7 @@ dispatch:
 			}
 			lastErr = err
 			msg.Attempts = append(msg.Attempts, store.DeliveryAttempt{
-				AttemptedAt: e.dispatchTime(now), Channel: ch, Provider: p.Name(),
+				AttemptedAt: e.dispatchTime(now), Channel: ch, Provider: safeProviderName(p),
 				Status: "failed", Error: redaction.RedactString(err.Error()), LatencyMs: elapsed,
 			})
 		}
@@ -530,6 +681,9 @@ dispatch:
 }
 
 func (e *Engine) dispatchTime(now time.Time) time.Time {
+	if e == nil || e.clock == nil {
+		return now
+	}
 	if current := e.clock(); current.After(now) {
 		return current
 	}
@@ -568,6 +722,9 @@ func (e *Engine) SendBatch(ctx context.Context, reqs []SendRequest) ([]*store.Me
 // ProcessScheduled dispatches up to 100 due messages whose ScheduledFor <= now.
 func (e *Engine) ProcessScheduled(ctx context.Context, tenantID string, now time.Time) (int, error) {
 	ctx = safeContext(ctx)
+	if e == nil || isNilValue(e.store) {
+		return 0, fmt.Errorf("kenyanotify: notification engine is not configured (nil store)")
+	}
 	const maxMessages = 100
 	list, err := e.store.ListMessages(ctx, store.Filter{
 		TenantID: tenantID, Status: store.StatusScheduled, DueBefore: &now, Limit: maxMessages,
@@ -645,6 +802,9 @@ func (e *Engine) processScheduled(ctx context.Context, candidate *store.Message,
 // IngestDeliveryReport processes provider DLRs and inbound replies (including Kenyan STOP/TOKA opt-outs).
 func (e *Engine) IngestDeliveryReport(ctx context.Context, tenantID string, rep *provider.DeliveryReport) (*store.Message, *store.OptOutRecord, error) {
 	ctx = safeContext(ctx)
+	if e == nil || isNilValue(e.store) {
+		return nil, nil, fmt.Errorf("kenyanotify: notification engine is not configured (nil store)")
+	}
 	if rep == nil || strings.TrimSpace(tenantID) == "" {
 		return nil, nil, fmt.Errorf("%w: tenant and delivery report are required", ErrInvalidRequest)
 	}

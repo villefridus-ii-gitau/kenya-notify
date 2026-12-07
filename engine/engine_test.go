@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,83 @@ func TestNilContextIsSafe(t *testing.T) {
 	}
 	if _, err := eng.ProcessScheduled(nil, "t", time.Now()); err != nil {
 		t.Fatalf("nil ctx scheduler: %v", err)
+	}
+}
+
+type panicProvider struct{}
+
+func (p *panicProvider) Name() string           { return "panicsms" }
+func (p *panicProvider) Channel() store.Channel { return store.ChannelSMS }
+func (p *panicProvider) Send(context.Context, provider.DispatchRequest) (*provider.DispatchResult, error) {
+	panic("provider exploded")
+}
+
+type badChannelProvider struct{}
+
+func (b *badChannelProvider) Name() string           { return "badchan" }
+func (b *badChannelProvider) Channel() store.Channel { return "carrier_pigeon" }
+func (b *badChannelProvider) Send(context.Context, provider.DispatchRequest) (*provider.DispatchResult, error) {
+	return &provider.DispatchResult{}, nil
+}
+
+func TestMisuseEngineIsPanicProofAndHints(t *testing.T) {
+	ctx := context.Background()
+	st := nosql.NewMemoryStore()
+	aud := audit.NewLogger(st)
+	tpl := templates.NewRegistry(st)
+	_ = tpl.SeedDefaults(ctx, "gck")
+	guard := compliance.NewGuard(st, aud, 0)
+	eng := New(st, tpl, guard, aud, nil)
+
+	// A panicking provider becomes a failed attempt; the next provider wins.
+	eng.RegisterProvider(&panicProvider{})
+	eng.RegisterProvider(provider.NewMockProvider(store.ChannelSMS, "ok_sms"))
+	msg, err := eng.Send(ctx, SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi"})
+	if err != nil || msg.Status != store.StatusSent || len(msg.Attempts) != 2 {
+		t.Fatalf("panic provider fallback: %+v err=%v", msg, err)
+	}
+
+	// Bad-channel and typed-nil providers are ignored, not fatal.
+	eng.RegisterProvider(&badChannelProvider{})
+	var nilMock *provider.MockProvider
+	eng.RegisterProvider(nilMock)
+
+	// Nil engine / nil store never panic.
+	var nilEng *Engine
+	if _, err := nilEng.Send(ctx, SendRequest{}); err == nil {
+		t.Fatal("nil engine send should error")
+	}
+	broken := New(nil, nil, nil, nil, nil)
+	if _, err := broken.Send(ctx, SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi"}); err == nil {
+		t.Fatal("unconfigured engine send should error")
+	}
+
+	cases := []struct {
+		name string
+		req  SendRequest
+		want string
+	}{
+		{"channel typo", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", Channel: "smss"}, `did you mean "sms"`},
+		{"fallback typo", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", FallbackChannels: []store.Channel{"emial"}}, `did you mean "email"`},
+		{"category typo", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", Category: "marketng"}, `did you mean "marketing"`},
+		{"tenant newline", SendRequest{TenantID: "gc\nk", Recipient: "0712345678", Body: "hi"}, "tenant_id"},
+		{"push token spaces", SendRequest{TenantID: "gck", Recipient: "tok1 tok2", Channel: store.ChannelPush, Body: "hi"}, "push recipient"},
+		{"template typo", SendRequest{TenantID: "gck", Recipient: "0712345678", TemplateCode: "otp_verfy", Vars: map[string]any{"code": "1"}}, "otp_verify"},
+		{"chan metadata", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", Metadata: map[string]any{"ch": make(chan int)}}, "metadata"},
+		{"huge body", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: strings.Repeat("x", (1<<20)+1)}, "exceeds"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := eng.Send(ctx, tc.req); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err=%v want containing %q", err, tc.want)
+			}
+		})
+	}
+
+	// Locale spellings normalize before rendering.
+	m, err := eng.Send(ctx, SendRequest{TenantID: "gck", Recipient: "0712345678", TemplateCode: "otp_verify", Locale: "swahili", Vars: map[string]any{"code": "42"}})
+	if err != nil || m.Locale != "sw" || !strings.Contains(m.Body, "Nambari") {
+		t.Fatalf("swahili locale: %+v err=%v", m, err)
 	}
 }
 

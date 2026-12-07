@@ -276,7 +276,13 @@ func WithProviders(ps ...provider.Provider) Option {
 
 // WithRateLimit sets the per-recipient hourly notification cap (0 disables it).
 func WithRateLimit(perHour int) Option {
-	return func(c *config) { c.notifyCfg.RateLimitPerHour = perHour }
+	return func(c *config) {
+		if perHour < 0 {
+			c.err = errors.Join(c.err, fmt.Errorf("rate limit per hour must not be negative (got %d); use 0 to disable", perHour))
+			return
+		}
+		c.notifyCfg.RateLimitPerHour = perHour
+	}
 }
 
 // WithClock injects a clock for deterministic scheduling and tests.
@@ -288,8 +294,14 @@ func WithClock(fn func() time.Time) Option {
 func WithTemplates(tenant ...string) Option {
 	return func(c *config) {
 		c.notifyCfg.SeedDefaultTemplates = true
-		if len(tenant) > 0 && tenant[0] != "" {
-			c.notifyCfg.SeedTenantID = tenant[0]
+		if len(tenant) > 1 {
+			c.err = errors.Join(c.err, errors.New("WithTemplates accepts at most one tenant; pass a single tenant ID"))
+			return
+		}
+		if len(tenant) == 1 {
+			if tid := strings.TrimSpace(tenant[0]); tid != "" {
+				c.notifyCfg.SeedTenantID = tid
+			}
 		}
 	}
 }
@@ -340,7 +352,13 @@ func WithoutAutoMigrate() Option {
 
 // WithMaxBodyBytes caps inbound HTTP request bodies (default 1 MiB).
 func WithMaxBodyBytes(n int64) Option {
-	return func(c *config) { c.notifyCfg.WebhookMaxBodyBytes = n }
+	return func(c *config) {
+		if n < 0 {
+			c.err = errors.Join(c.err, fmt.Errorf("max body bytes must not be negative (got %d); use 0 for the 1 MiB default", n))
+			return
+		}
+		c.notifyCfg.WebhookMaxBodyBytes = n
+	}
 }
 
 // Client is a ready-to-use notification client.
@@ -398,11 +416,16 @@ func validateSendOptions(o *SendOptions) error {
 		}
 		o.Category = cat
 	}
-	for _, ch := range o.Fallback {
+	for i, ch := range o.Fallback {
 		c := Channel(strings.ToLower(strings.TrimSpace(string(ch))))
 		if !oneOfChannel(c) {
+			if hint := provider.SuggestNearest(string(c), validChannels); hint != "" {
+				return fmt.Errorf("%w: unknown fallback channel %q; did you mean %q? (valid: %s)",
+					ErrInvalidRequest, ch, hint, strings.Join(validChannels, ", "))
+			}
 			return fmt.Errorf("%w: unknown fallback channel %q (valid: %s)", ErrInvalidRequest, ch, strings.Join(validChannels, ", "))
 		}
+		o.Fallback[i] = c
 	}
 	return nil
 }
@@ -517,6 +540,7 @@ func (c *Client) VerifyAudit(ctx context.Context, tenant string) (*ChainVerifica
 	if err := c.check(); err != nil {
 		return nil, err
 	}
+	tenant = strings.TrimSpace(tenant)
 	if tenant == "" {
 		tenant = DefaultTenant
 	}
@@ -531,6 +555,7 @@ func (c *Client) IngestDeliveryReport(ctx context.Context, tenant string, rep *D
 	if rep == nil {
 		return nil, nil, fmt.Errorf("kenyanotify: nil DeliveryReport")
 	}
+	tenant = strings.TrimSpace(tenant)
 	if tenant == "" {
 		tenant = DefaultTenant
 	}

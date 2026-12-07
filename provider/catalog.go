@@ -197,11 +197,21 @@ func CanonicalName(raw string) string {
 
 // SuggestNearest returns the closest candidate to value, or "" when nothing
 // is close enough. It powers typo hints for provider and channel names.
+// Comparison uses folded forms only (no provider-alias resolution): alias
+// resolution would turn the channel candidate "email" into "emailhttp"
+// and defeat fuzzy matching for non-provider vocabularies.
 func SuggestNearest(value string, candidates []string) string {
-	v := NormalizeProviderName(value)
+	v := foldName(value)
+	if v == "" || len(v) > 64 {
+		return ""
+	}
 	best, bestDist := "", 1<<30
 	for _, c := range candidates {
-		d := levenshtein(v, NormalizeProviderName(c))
+		cf := foldName(c)
+		if cf == "" {
+			continue
+		}
+		d := levenshtein(v, cf)
 		if d < bestDist {
 			best, bestDist = c, d
 		}

@@ -103,7 +103,8 @@ var catalog = []CatalogEntry{
 		Requires: []string{"api_key", "from"}, Allows: []string{"api_key", "from", "endpoint"}},
 	{Name: "smtp", Label: "SMTP relay", Channel: store.ChannelEmail, Region: RegionGlobal,
 		Requires: []string{"smtp_addr", "from"},
-		Allows:   []string{"smtp_addr", "smtp_username", "smtp_password", "from"}},
+		Allows:   []string{"smtp_addr", "smtp_port", "smtp_username", "smtp_password", "from"},
+		Notes:    "smtp_addr is host:port; smtp_host/smtp_port split form is also accepted."},
 	{Name: "email_http", Label: "Generic HTTP email relay", Channel: store.ChannelEmail, Region: RegionGlobal,
 		Requires: []string{"endpoint", "from"}, Allows: []string{"endpoint", "api_key", "from"}},
 }

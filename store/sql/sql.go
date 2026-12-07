@@ -113,15 +113,62 @@ func detectDialect(db *stdsql.DB) Dialect {
 	}
 }
 
+func suggestDialect(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	best, bestDist := "", 1<<30
+	for _, c := range []string{"postgres", "postgresql", "mysql", "mariadb", "sqlite", "sqlite3"} {
+		d := levenshtein(v, c)
+		if d < bestDist {
+			best, bestDist = c, d
+		}
+	}
+	if bestDist <= 3 {
+		return best
+	}
+	return ""
+}
+
+func levenshtein(a, b string) int {
+	la, lb := len(a), len(b)
+	prev := make([]int, lb+1)
+	cur := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = minInt(cur[j-1]+1, minInt(prev[j]+1, prev[j-1]+cost))
+		}
+		prev, cur = cur, prev
+	}
+	return prev[lb]
+}
+
+func minInt(a, b int) int {
+	if b < a {
+		return b
+	}
+	return a
+}
+
 func normalizeOptions(opts Options) (Options, error) {
 	opts.Dialect = canonicalDialect(opts.Dialect)
 	if opts.Dialect == "" {
-		opts.Dialect = DialectPostgres
+		return opts, fmt.Errorf("SQL dialect is required (valid: postgres, mysql, sqlite)")
 	}
 	switch opts.Dialect {
 	case DialectPostgres, DialectMySQL, DialectSQLite:
 	default:
-		return opts, fmt.Errorf("unsupported SQL dialect %q", opts.Dialect)
+		msg := fmt.Sprintf("unsupported SQL dialect %q (valid: postgres, mysql, sqlite; common aliases: postgresql, mariadb, sqlite3)", opts.Dialect)
+		if hint := suggestDialect(string(opts.Dialect)); hint != "" {
+			msg += fmt.Sprintf("; did you mean %q?", hint)
+		}
+		return opts, fmt.Errorf("%s", msg)
 	}
 	if opts.TablePrefix == "" {
 		opts.TablePrefix = "kn_"

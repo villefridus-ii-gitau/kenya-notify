@@ -98,12 +98,26 @@ func NewContext(ctx context.Context, cfg Config) (*NotifyHub, error) {
 	if cfg.AuditDBDialect != "" && strings.TrimSpace(cfg.AuditDBDSN) == "" {
 		return nil, fmt.Errorf("audit database DSN is required")
 	}
+	if cfg.RateLimitPerHour < 0 {
+		return nil, fmt.Errorf("rate limit per hour must not be negative (got %d); use 0 to disable", cfg.RateLimitPerHour)
+	}
+	if cfg.WebhookMaxBodyBytes < 0 {
+		return nil, fmt.Errorf("webhook max body bytes must not be negative (got %d); use 0 for the default", cfg.WebhookMaxBodyBytes)
+	}
+	if cfg.HTTPBearerToken != "" && strings.TrimSpace(cfg.HTTPBearerToken) == "" {
+		return nil, fmt.Errorf("HTTP bearer token must not be blank (fix the token or omit it entirely)")
+	}
+	cfg.SeedTenantID = strings.TrimSpace(cfg.SeedTenantID)
 	for i, p := range cfg.Providers {
 		if isNil(p) {
 			return nil, fmt.Errorf("provider %d is nil", i+1)
 		}
-		if !p.Channel().Valid() {
-			return nil, fmt.Errorf("provider %d has an unsupported channel", i+1)
+		ch, panicked := safeProviderChannel(p)
+		if panicked {
+			return nil, fmt.Errorf("provider %d (%s) panicked when reporting its channel", i+1, safeProviderName(p))
+		}
+		if !ch.Valid() {
+			return nil, fmt.Errorf("provider %d (%s) has an unsupported channel %q (valid: sms, whatsapp, email, push)", i+1, safeProviderName(p), string(ch))
 		}
 	}
 	st := cfg.Store
@@ -198,6 +212,30 @@ func NewContext(ctx context.Context, cfg Config) (*NotifyHub, error) {
 		WebhookSecrets: cfg.WebhookSecrets, WebhookMaxBodyBytes: cfg.WebhookMaxBodyBytes,
 		HTTPBearerToken: cfg.HTTPBearerToken, TrustHTTPMiddleware: cfg.TrustHTTPMiddleware,
 	}, nil
+}
+
+// safeProviderChannel reports p's channel, converting a panic in a custom
+// provider into a detectable failure instead of crashing hub construction.
+func safeProviderChannel(p provider.Provider) (ch store.Channel, panicked bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			panicked = true
+		}
+	}()
+	return p.Channel(), false
+}
+
+func safeProviderName(p provider.Provider) (name string) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			name = "unknown"
+		}
+	}()
+	name = p.Name()
+	if name == "" {
+		name = "unknown"
+	}
+	return name
 }
 
 // isNil also checks typed nil values passed as interface implementations.

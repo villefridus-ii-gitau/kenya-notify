@@ -3,6 +3,7 @@ package kenyanotify
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -209,16 +210,16 @@ func buildProvider(ps ProviderSetup, channel Channel) (provider.Provider, error)
 	if err := validateCredentialKeys(entry, c); err != nil {
 		return nil, err
 	}
-	apiKey := first(c, "apikey", "token", "key", "accesstoken")
+	apiKey := first(c, "apikey", "apitoken", "apisecret", "accesstoken", "token", "key")
 	partnerID := first(c, "partnerid", "partner")
 	username := first(c, "username", "user", "accountsid")
 	password := first(c, "password", "secret", "authtoken", "consumersecret")
-	from := first(c, "from", "fromemail", "senderemail")
-	endpoint := first(c, "endpoint", "url", "baseurl")
+	from := first(c, "from", "fromaddress", "fromemail", "senderemail")
+	endpoint := first(c, "endpoint", "apiurl", "endpointurl", "url", "baseurl")
 
 	sms := provider.SMSConfig{
 		APIKey: apiKey, PartnerID: partnerID, Username: username,
-		Password: password, SenderID: first(c, "senderid", "sender", "shortcode"),
+		Password: password, SenderID: first(c, "senderid", "sender", "sendername", "shortcode"),
 		Endpoint: endpoint,
 	}
 	mail := provider.EmailServiceConfig{
@@ -308,6 +309,13 @@ func buildProvider(ps ProviderSetup, channel Channel) (provider.Provider, error)
 	case "robilworld":
 		return provider.NewRobilWorldEmail(mail)
 	case "smtp":
+		// Accept split host/port spellings (smtp_host + smtp_port) in
+		// addition to a combined smtp_addr.
+		if port := first(c, "smtpport"); port != "" {
+			if _, _, err := net.SplitHostPort(mail.SMTPAddr); err != nil {
+				mail.SMTPAddr = net.JoinHostPort(mail.SMTPAddr, port)
+			}
+		}
 		return provider.NewSMTPEmail(mail)
 	case "email_http":
 		return provider.NewHTTPEmail(mail)
@@ -327,7 +335,14 @@ func normalizeCredentials(in map[string]string) (map[string]string, error) {
 	canonicalValues := make(map[string]string, len(in))
 	conflicts := map[string]bool{}
 	for k, v := range in {
-		k, v = normCredKey(k), strings.TrimSpace(v)
+		nk := normCredKey(k)
+		if nk == "" {
+			return nil, fmt.Errorf("credential key %q is empty (remove it or give it a name like \"api_key\")", k)
+		}
+		k, v = nk, strings.TrimSpace(v)
+		if v == "" {
+			continue // unset env-style entries are treated as absent
+		}
 		canonical := credentialAliases[k]
 		if canonical == "" {
 			canonical = k
@@ -363,15 +378,16 @@ func first(m map[string]string, keys ...string) string {
 // required key is present and how to display an unexpected one.
 var credentialAliases = map[string]string{
 	"apikey": "api_key", "key": "api_key", "token": "api_key", "accesstoken": "api_key", "api_key": "api_key",
+	"apitoken": "api_key", "apisecret": "api_key",
 	"partnerid": "partner_id", "partner": "partner_id", "partner_id": "partner_id",
 	"username": "username", "user": "username", "accountsid": "username",
 	"password": "password", "secret": "password", "authtoken": "password", "consumersecret": "password",
-	"from": "from", "fromemail": "from", "senderemail": "from",
-	"endpoint": "endpoint", "url": "endpoint", "baseurl": "endpoint",
-	"senderid": "sender_id", "sender": "sender_id", "shortcode": "sender_id", "sender_id": "sender_id",
+	"from": "from", "fromaddress": "from", "fromemail": "from", "senderemail": "from",
+	"endpoint": "endpoint", "url": "endpoint", "baseurl": "endpoint", "apiurl": "endpoint", "endpointurl": "endpoint",
+	"senderid": "sender_id", "sender": "sender_id", "sendername": "sender_id", "shortcode": "sender_id", "sender_id": "sender_id",
 	"accountid": "account_id", "account_id": "account_id",
 	"domain":   "domain",
-	"smtpaddr": "smtp_addr", "smtphost": "smtp_addr", "smtp_addr": "smtp_addr",
+	"smtpaddr": "smtp_addr", "smtphost": "smtp_addr", "smtp_addr": "smtp_addr", "smtpport": "smtp_port", "smtp_port": "smtp_port",
 	"smtpusername": "smtp_username", "smtp_password": "smtp_password", "smtppassword": "smtp_password",
 	"statuscallback": "status_callback", "status_callback": "status_callback",
 	"tofield": "to_field", "messagefield": "message_field",
@@ -380,7 +396,7 @@ var credentialAliases = map[string]string{
 var credentialDisplay = map[string]string{
 	"api_key": "APIKey", "partner_id": "PartnerID", "username": "Username", "password": "Password",
 	"from": "From", "endpoint": "Endpoint", "sender_id": "SenderID", "account_id": "AccountID",
-	"domain": "Domain", "smtp_addr": "SMTPAddr", "smtp_username": "SMTPUsername",
+	"domain": "Domain", "smtp_addr": "SMTPAddr", "smtp_port": "SMTPPort", "smtp_username": "SMTPUsername",
 	"smtp_password": "SMTPPassword", "status_callback": "StatusCallback",
 }
 

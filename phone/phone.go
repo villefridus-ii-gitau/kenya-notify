@@ -18,8 +18,9 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 	if trimmed == "" {
 		return "", "", "", fmt.Errorf("%w: empty input", ErrInvalidKenyanPhone)
 	}
-	var digits [12]byte
+	var digits [14]byte
 	n := 0
+	seenPlus := false
 	for _, r := range trimmed {
 		if r >= '0' && r <= '9' {
 			if n == len(digits) {
@@ -27,7 +28,14 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 			}
 			digits[n] = byte(r)
 			n++
-		} else if r == '+' || r == ' ' || r == '-' || r == '(' || r == ')' {
+		} else if r == '+' {
+			// A leading '+' is fine ("+254..."); "++254..." or "07+12..."
+			// is a copy/paste accident worth reporting, not silently fixing.
+			if seenPlus || n > 0 {
+				return "", "", "", fmt.Errorf("%w: '+' may only appear once, at the start", ErrInvalidKenyanPhone)
+			}
+			seenPlus = true
+		} else if r == ' ' || r == '\t' || r == '-' || r == '.' || r == '(' || r == ')' {
 			continue
 		} else {
 			return "", "", "", fmt.Errorf("%w: expected ASCII digits and phone separators", ErrInvalidKenyanPhone)
@@ -35,6 +43,8 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 	}
 	d := string(digits[:n])
 	switch {
+	case strings.HasPrefix(d, "00254") && len(d) == 14:
+		msisdn = d[2:]
 	case strings.HasPrefix(d, "254") && len(d) == 12:
 		msisdn = d
 	case strings.HasPrefix(d, "0") && len(d) == 10:
@@ -42,7 +52,7 @@ func Normalize(raw string) (e164 string, msisdn string, carrier string, err erro
 	case (strings.HasPrefix(d, "7") || strings.HasPrefix(d, "1")) && len(d) == 9:
 		msisdn = "254" + d
 	default:
-		return "", "", "", fmt.Errorf("%w: expected 9 to 12 digits in a Kenyan format", ErrInvalidKenyanPhone)
+		return "", "", "", fmt.Errorf("%w: expected 9 to 12 digits in a Kenyan format (e.g. 0712345678 or +254712345678)", ErrInvalidKenyanPhone)
 	}
 	sub := msisdn[3:]
 	if sub[0] != '7' && sub[0] != '1' {
@@ -72,8 +82,18 @@ func RecipientForms(raw string) []string {
 // ClassifyCarrier infers the Kenyan mobile network operator from its prefix.
 func ClassifyCarrier(msisdn string) string {
 	d := strings.TrimPrefix(strings.TrimSpace(msisdn), "+")
-	if strings.HasPrefix(d, "0") && len(d) == 10 {
+	for _, r := range d {
+		if r < '0' || r > '9' {
+			return "unknown"
+		}
+	}
+	switch {
+	case strings.HasPrefix(d, "0") && len(d) == 10:
 		d = "254" + d[1:]
+	case (strings.HasPrefix(d, "7") || strings.HasPrefix(d, "1")) && len(d) == 9:
+		d = "254" + d
+	case strings.HasPrefix(d, "00254") && len(d) == 14:
+		d = d[2:]
 	}
 	if !strings.HasPrefix(d, "254") || len(d) != 12 {
 		return "unknown"

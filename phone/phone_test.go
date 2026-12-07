@@ -19,6 +19,10 @@ func TestNormalizeClassifyAndMask(t *testing.T) {
 		{"0771998877", "+254771998877", "254771998877", "telkom"},
 		{"254763445566", "+254763445566", "254763445566", "equitel"},
 		{"0747123456", "+254747123456", "254747123456", "faiba"},
+		{"0712.345.678", "+254712345678", "254712345678", "safaricom"},
+		{"0712\t345 678", "+254712345678", "254712345678", "safaricom"},
+		{"00254712345678", "+254712345678", "254712345678", "safaricom"},
+		{"+254-712-345-678", "+254712345678", "254712345678", "safaricom"},
 	}
 	for _, tc := range cases {
 		e164, msisdn, carrier, err := Normalize(tc.in)
@@ -34,7 +38,7 @@ func TestNormalizeClassifyAndMask(t *testing.T) {
 		t.Fatalf("Mask mismatch: %q", got)
 	}
 
-	for _, bad := range []string{"", "0812345678", "12345", "+447911123456", "071234abcd"} {
+	for _, bad := range []string{"", "0812345678", "12345", "+447911123456", "071234abcd", "++254712345678", "07+12345678", "2547123456789", "0025471234567", "0712/345678"} {
 		if _, _, _, err := Normalize(bad); !errors.Is(err, ErrInvalidKenyanPhone) {
 			t.Fatalf("expected ErrInvalidKenyanPhone for %q, got %v", bad, err)
 		}

@@ -45,6 +45,9 @@ type VerificationReport struct {
 
 // FormatText returns a clean terminal-friendly verification report.
 func (r *VerificationReport) FormatText() string {
+	if r == nil {
+		return "=== Kenya Notify Verification [FAIL] (no report) ===\n"
+	}
 	var sb strings.Builder
 	status := "PASS"
 	if !r.Passed {
@@ -104,7 +107,19 @@ func NewRunner(opts Options) *Runner {
 }
 
 func (r *Runner) RunAll(ctx context.Context) (*VerificationReport, error) {
-	baseURL := strings.TrimRight(r.opts.BaseURL, "/")
+	if r == nil {
+		return nil, fmt.Errorf("verify: runner is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(r.opts.BaseURL), "/")
+	if baseURL != "" {
+		u, err := url.Parse(baseURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("verify: BaseURL %q must be an http(s) URL with a host (e.g. http://localhost:8092)", r.opts.BaseURL)
+		}
+	}
 	remote := baseURL != ""
 	if baseURL == "" {
 		if r.opts.Handler == nil {

@@ -40,6 +40,7 @@ func main() {
 		fs := flag.NewFlagSet("routes", flag.ExitOnError)
 		cat := fs.String("category", "all", "Route category (all, system, messages, templates, optouts, webhooks, audit)")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		list, err := routes.ResolvePredefined(*cat)
 		must(err)
 		printJSON(list)
@@ -48,19 +49,30 @@ func main() {
 		fs := flag.NewFlagSet("normalize", flag.ExitOnError)
 		num := fs.String("phone", "", "Kenyan phone number")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		e164, msisdn, car, err := phone.Normalize(*num)
 		must(err)
 		printJSON(map[string]any{"e164": e164, "msisdn": msisdn, "carrier": car, "masked": phone.Mask(e164)})
 
 	case "providers":
 		fs := flag.NewFlagSet("providers", flag.ExitOnError)
-		channel := fs.String("channel", "all", "Filter by channel (sms, whatsapp, email)")
+		channel := fs.String("channel", "all", "Filter by channel (sms, whatsapp, email, push)")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
+		ch := strings.ToLower(strings.TrimSpace(*channel))
+		switch ch {
+		case "all", "sms", "whatsapp", "email", "push":
+		default:
+			if hint := provider.SuggestNearest(ch, []string{"all", "sms", "whatsapp", "email", "push"}); hint != "" {
+				must(fmt.Errorf("--channel %q is not valid; did you mean %q? (valid: all, sms, whatsapp, email, push)", *channel, hint))
+			}
+			must(fmt.Errorf("--channel %q is not valid (valid: all, sms, whatsapp, email, push)", *channel))
+		}
 		list := provider.Catalog()
-		if *channel != "all" {
+		if ch != "all" {
 			var filtered []provider.CatalogEntry
 			for _, e := range list {
-				if string(e.Channel) == *channel {
+				if string(e.Channel) == ch {
 					filtered = append(filtered, e)
 				}
 			}
@@ -75,6 +87,7 @@ func main() {
 		prefix := fs.String("table-prefix", "kn_", "Table prefix")
 		schema := fs.String("db-schema", "", "Optional SQL schema")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		st := openSQLStore(*dialect, *dsn, *prefix, *schema)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err := st.Migrate(ctx)
@@ -92,6 +105,7 @@ func main() {
 		ch := fs.String("channel", "sms", "Channel (sms, whatsapp, email, push)")
 		body := fs.String("body", "", "Message body")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		h := openHub(*dialect, *dsn, *prefix, "")
 		defer h.Close()
 		msg, err := h.Engine.Send(context.Background(), engine.SendRequest{
@@ -108,6 +122,7 @@ func main() {
 		schema := fs.String("db-schema", "", "Optional SQL schema")
 		tenant := fs.String("tenant", "default", "Tenant ID")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		st := openSQLStore(*dialect, *dsn, *prefix, *schema)
 		ver, err := audit.NewLogger(st).VerifyChain(context.Background(), *tenant)
 		must(errors.Join(err, st.Close()))
@@ -125,6 +140,7 @@ func main() {
 		tenant := fs.String("tenant", "cli-verify", "Tenant ID")
 		asJSON := fs.Bool("json", false, "Print JSON")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		opts := verify.Options{BaseURL: *baseURL, TenantID: *tenant, BearerToken: os.Getenv("KENYA_NOTIFY_API_TOKEN")}
@@ -153,6 +169,7 @@ func main() {
 		prefix := fs.String("table-prefix", "kn_", "Table prefix")
 		schema := fs.String("db-schema", "", "Optional SQL schema")
 		_ = fs.Parse(os.Args[2:])
+		mustNoArgs(fs)
 		token := strings.TrimSpace(os.Getenv("KENYA_NOTIFY_API_TOKEN"))
 		must(validateListenAddress(*addr, token))
 		h := openHub(*dialect, *dsn, *prefix, *schema)
@@ -170,8 +187,26 @@ func main() {
 		must(errors.Join(err, h.Close()))
 
 	default:
+		cmd := os.Args[1]
+		if hint := provider.SuggestNearest(cmd, cliCommands); hint != "" {
+			fmt.Fprintf(os.Stderr, "error: unknown command %q; did you mean %q?\n\n", cmd, hint)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: unknown command %q\n\n", cmd)
+		}
 		printUsage()
 		os.Exit(1)
+	}
+}
+
+var cliCommands = []string{"routes", "normalize", "providers", "migrate", "send", "verify-audit", "verify", "serve"}
+
+// mustNoArgs rejects stray positional arguments (e.g. "normalize 0712345678"
+// without --phone): the flag package stops parsing at the first positional,
+// so ignoring them would silently run with empty flag values.
+func mustNoArgs(fs *flag.FlagSet) {
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument(s) %s for %q (flags must be given as --name value; run with -h for usage)\n", strings.Join(fs.Args(), " "), fs.Name())
+		os.Exit(2)
 	}
 }
 

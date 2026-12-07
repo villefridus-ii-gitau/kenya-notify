@@ -74,6 +74,9 @@ func ResolvePredefined(category string) ([]RouteSpec, error) {
 		}
 	}
 	if len(out) == 0 {
+		if hint := suggestCategory(c); hint != "" {
+			return nil, fmt.Errorf("unknown route category %q; did you mean %q? (available: all, system, messages, templates, optouts, webhooks, audit)", category, hint)
+		}
 		return nil, fmt.Errorf("unknown route category %q (available: all, system, messages, templates, optouts, webhooks, audit)", category)
 	}
 	return out, nil
@@ -89,6 +92,21 @@ func NormalizePrefix(prefix string) string {
 		p = "/" + p
 	}
 	return strings.TrimRight(p, "/")
+}
+
+var routeCategories = []string{"system", "messages", "templates", "optouts", "webhooks", "audit"}
+
+func suggestCategory(v string) string {
+	best, bestDist := "", 1<<30
+	for _, c := range routeCategories {
+		if d := levenshtein(v, c); d < bestDist {
+			best, bestDist = c, d
+		}
+	}
+	if bestDist <= 2 {
+		return best
+	}
+	return ""
 }
 
 // SuggestClosestPath returns the closest route path for typoed URLs.

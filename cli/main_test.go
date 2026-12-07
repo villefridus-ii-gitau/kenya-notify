@@ -26,4 +26,35 @@ func TestNotifyCLI(t *testing.T) {
 	if out, err := exec.Command(bin, "verify-audit", "--db-dialect", "sqlite", "--db-dsn", dbPath, "--tenant", "cli-kn").CombinedOutput(); err != nil || !strings.Contains(string(out), `"valid": true`) {
 		t.Fatalf("verify-audit failed: %v\n%s", err, out)
 	}
+
+	// Misuse: typoed command suggests the right one.
+	out, err = exec.Command(bin, "sned").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), `"send"`) {
+		t.Fatalf("typo command: err=%v out=%s", err, out)
+	}
+	// Misuse: stray positional argument is rejected instead of ignored.
+	out, err = exec.Command(bin, "normalize", "0712345678").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "unexpected argument") {
+		t.Fatalf("positional arg: err=%v out=%s", err, out)
+	}
+	// Misuse: typoed providers channel errors with a suggestion.
+	out, err = exec.Command(bin, "providers", "--channel", "smss").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), `"sms"`) {
+		t.Fatalf("providers channel typo: err=%v out=%s", err, out)
+	}
+	// Uppercase channel is normalized and works.
+	out, err = exec.Command(bin, "providers", "--channel", "SMS").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "africastalking") {
+		t.Fatalf("providers --channel SMS: err=%v out=%s", err, out)
+	}
+	// Misuse: typoed routes category suggests the right one.
+	out, err = exec.Command(bin, "routes", "--category", "mesages").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "messages") {
+		t.Fatalf("routes category typo: err=%v out=%s", err, out)
+	}
+	// Misuse: scheme-less verify base URL is a clear upfront error.
+	out, err = exec.Command(bin, "verify", "--base-url", "localhost:8092").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "BaseURL") {
+		t.Fatalf("verify bad base-url: err=%v out=%s", err, out)
+	}
 }

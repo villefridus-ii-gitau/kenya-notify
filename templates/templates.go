@@ -302,9 +302,8 @@ func pickLocale(bodies map[string]string, requested string) (string, string) {
 	if body, ok := bodies[want]; ok {
 		return want, body
 	}
-	base := want
 	if i := strings.Index(want, "-"); i >= 0 {
-		base = normalizeLocaleKey(want[:i])
+		base := normalizeLocaleKey(want[:i])
 		if body, ok := bodies[base]; ok {
 			return base, body
 		}

@@ -23,17 +23,20 @@ func TestNilContextIsSafe(t *testing.T) {
 	eng := New(st, tpl, guard, aud, nil)
 	eng.RegisterProvider(provider.NewMockProvider(store.ChannelSMS, "mock_sms"))
 
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the engine must not panic
 	msg, err := eng.Send(nil, SendRequest{
 		TenantID: "t", Recipient: "0712345678", Channel: store.ChannelSMS, Body: "hi",
 	})
 	if err != nil || msg.Status != store.StatusSent {
 		t.Fatalf("nil ctx send: %+v err=%v", msg, err)
 	}
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the engine must not panic
 	if _, _, err := eng.IngestDeliveryReport(nil, "t", &provider.DeliveryReport{
 		Provider: "mock_sms", ProviderMessageID: msg.ProviderMessageID, Status: store.StatusDelivered,
 	}); err != nil {
 		t.Fatalf("nil ctx DLR: %v", err)
 	}
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the engine must not panic
 	if _, err := eng.ProcessScheduled(nil, "t", time.Now()); err != nil {
 		t.Fatalf("nil ctx scheduler: %v", err)
 	}

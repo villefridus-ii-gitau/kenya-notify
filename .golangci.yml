@@ -1,0 +1,23 @@
+# golangci-lint v2 configuration. The linter selection is the v2 default
+# set (errcheck, govet, ineffassign, staticcheck, unused); CI runs the
+# version pinned in .github/workflows/checks.yml. Keep exclusions narrow
+# and justified so new real findings still fail the build.
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # Cleanup closes (deferred Close on bodies, connections, clients and
+      # test stores) idiomatically ignore their error: by the time a
+      # deferred Close runs there is no useful recovery left, and every
+      # Go codebase writes `defer x.Close()`. Non-deferred Close errors
+      # that matter (hub/client lifecycle in production paths) are
+      # returned explicitly in code and stay checked via other findings.
+      - linters:
+          - errcheck
+        text: 'Error return value of `.*\.Close` is not checked'
+      # Example programs defer os.RemoveAll on their temp dirs.
+      - linters:
+          - errcheck
+        text: 'Error return value of `os\.RemoveAll` is not checked'
+        path: 'examples/'

@@ -82,6 +82,7 @@ func TestMisuseProviderSendGuards(t *testing.T) {
 		t.Fatalf("empty SMS body: %v", err)
 	}
 	// Nil context must be usable (converted to Background centrally).
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: providers must not panic
 	res, err := gs.Send(nil, DispatchRequest{Recipient: "0712345678", Body: "hi"})
 	if err != nil || res == nil {
 		t.Fatalf("nil ctx send: %v", err)

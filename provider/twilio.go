@@ -122,12 +122,12 @@ func (t *TwilioSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchRes
 func twilioErrorCode(code any) ErrorCode {
 	s := stringify(code)
 	if n, err := strconv.Atoi(s); err == nil {
-		switch {
-		case n == 20003 || n == 20403:
+		switch n {
+		case 20003, 20403:
 			return ErrAuthentication
-		case n == 30007 || n == 30003 || n == 30005:
+		case 30007, 30003, 30005:
 			return ErrInvalidRecipient
-		case n == 30008 || n == 30010:
+		case 30008, 30010:
 			return ErrInsufficientFunds
 		}
 	}

@@ -104,12 +104,14 @@ func TestConcurrentDefaultResetAndClose(t *testing.T) {
 
 func TestNilClientNeverPanics(t *testing.T) {
 	var c *kn.Client
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the client must not panic
 	if _, err := c.Send(nil, kn.SendOptions{}); err == nil {
 		t.Fatal("expected error from nil client")
 	}
 	if _, err := c.SendText(context.Background(), "0712345678", "hi"); err == nil {
 		t.Fatal("expected error from nil client SendText")
 	}
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the client must not panic
 	if _, ok, _ := c.SendBatch(nil, nil); ok != 0 {
 		t.Fatal("unexpected success count from nil client")
 	}
@@ -161,6 +163,7 @@ func TestClientRejectsCommonMistakes(t *testing.T) {
 	}
 
 	// Casing/whitespace are tolerated, and a nil context is safe.
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the client must not panic
 	msg, err := c.Send(nil, kn.SendOptions{To: "0712345678", Channel: " WhatsApp ", Body: "hi"})
 	if err != nil || msg.Channel != kn.ChannelWhatsApp {
 		t.Fatalf("normalized channel/nil ctx send: %+v err=%v", msg, err)
@@ -171,6 +174,7 @@ func TestClientRejectsCommonMistakes(t *testing.T) {
 		{To: "0712345678", Body: "ok"},
 		{To: "bad", Body: "nope"},
 	}
+	//nolint:staticcheck // SA1012 intentional nil-context misuse test: the client must not panic
 	_, ok, failed := c.SendBatch(nil, opts)
 	if ok != 1 || failed != 1 || opts[0].Channel != "" {
 		t.Fatalf("batch: ok=%d failed=%d opts=%+v", ok, failed, opts)

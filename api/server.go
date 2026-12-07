@@ -94,6 +94,9 @@ func Mount(mux *http.ServeMux, hub *notify.NotifyHub, opts MountOptions) (*Serve
 	if mux == nil || hub == nil {
 		return nil, fmt.Errorf("mux and hub are required")
 	}
+	if opts.MaxBodyBytes < 0 {
+		return nil, fmt.Errorf("kenya-notify: MaxBodyBytes must not be negative (got %d); use 0 for the 1 MiB default", opts.MaxBodyBytes)
+	}
 	rawPrefix := strings.TrimSpace(opts.Prefix)
 	prefix := routes.NormalizePrefix(rawPrefix)
 	if (prefix == "" && rawPrefix != "" && rawPrefix != "/") ||

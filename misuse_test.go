@@ -79,6 +79,22 @@ func TestMisuseHubAndDialectValidation(t *testing.T) {
 	}
 }
 
+func TestMisuseUseAfterClose(t *testing.T) {
+	c, err := kn.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Send(context.Background(), kn.SendOptions{To: "0712345678", Body: "hi"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("send after close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("double close should be harmless: %v", err)
+	}
+}
+
 func TestMisuseComplianceChannels(t *testing.T) {
 	ctx := context.Background()
 	g := compliance.NewGuard(nosql.NewMemoryStore(), nil, 0)

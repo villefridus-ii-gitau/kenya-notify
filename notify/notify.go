@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-notify/audit"
@@ -77,6 +78,7 @@ type NotifyHub struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	closed    atomic.Bool
 }
 
 // New initializes NotifyHub with shared DB, dedicated DB, SplitStore, or in-memory persistence.
@@ -252,12 +254,21 @@ func isNil(v any) bool {
 	}
 }
 
+// Closed reports whether Close has been called.
+func (h *NotifyHub) Closed() bool {
+	if h == nil {
+		return true
+	}
+	return h.closed.Load()
+}
+
 // Close releases the managed store once. The caller retains its shared *sql.DB.
 func (h *NotifyHub) Close() error {
 	if h == nil {
 		return nil
 	}
 	h.closeOnce.Do(func() {
+		h.closed.Store(true)
 		if h.Store != nil {
 			h.closeErr = h.Store.Close()
 		}

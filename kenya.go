@@ -384,6 +384,9 @@ func (c *Client) check() error {
 	if c == nil || c.hub == nil {
 		return fmt.Errorf("kenyanotify: nil Client (call New(), NewSetup() or Default() first)")
 	}
+	if c.hub.Closed() {
+		return fmt.Errorf("kenyanotify: client is closed (create a new one with New(), NewSetup() or Default())")
+	}
 	return nil
 }
 

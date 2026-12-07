@@ -122,16 +122,33 @@ func TestJSONLimitsAndPagination(t *testing.T) {
 		Messages   []*store.Message
 		NextOffset int `json:"next_offset"`
 	}
+	// Both messages are created within the same clock tick on some
+	// platforms (notably Windows), so the (created_at, id) ordering need
+	// not match insertion order. The pagination contract is: exactly one
+	// message per page, next_offset advances, pages are disjoint and
+	// together cover both messages.
 	rec = doRaw(srv, http.MethodGet, "/v1/messages?tenant_id=test&limit=1", nil, nil)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
-		len(page.Messages) != 1 || page.Messages[0].Body != "first" || page.NextOffset != 1 {
+		len(page.Messages) != 1 || page.NextOffset != 1 {
 		t.Fatalf("first page: %d %s", rec.Code, rec.Body.String())
 	}
+	firstBody := page.Messages[0].Body
+	if firstBody != "first" && firstBody != "second" {
+		t.Fatalf("first page: unexpected body %q", firstBody)
+	}
 	page.NextOffset = 0
+	page.Messages = nil
 	rec = doRaw(srv, http.MethodGet, "/v1/messages?tenant_id=test&limit=1&offset=1", nil, nil)
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
-		len(page.Messages) != 1 || page.Messages[0].Body != "second" || page.NextOffset != 0 {
+		len(page.Messages) != 1 || page.NextOffset != 0 {
 		t.Fatalf("last page: %d %s", rec.Code, rec.Body.String())
+	}
+	other := "second"
+	if firstBody == "second" {
+		other = "first"
+	}
+	if page.Messages[0].Body != other {
+		t.Fatalf("last page: want the other message %q after %q, got %q (%s)", other, firstBody, page.Messages[0].Body, rec.Body.String())
 	}
 }
 

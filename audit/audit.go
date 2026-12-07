@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,8 +50,23 @@ func NewLogger(st store.Store) *Logger {
 	return &Logger{store: st}
 }
 
+func (l *Logger) ready() error {
+	if l == nil || l.store == nil {
+		return fmt.Errorf("audit logger is not configured (nil store)")
+	}
+	return nil
+}
+
 // Record persists an immutable, PII-redacted, hash-chained AuditEntry.
 func (l *Logger) Record(ctx context.Context, ev Event) (*store.AuditEntry, error) {
+	if err := l.ready(); err != nil {
+		return nil, err
+	}
+	ev.TenantID = strings.TrimSpace(ev.TenantID)
+	ev.Action = strings.TrimSpace(ev.Action)
+	if ev.TenantID == "" || ev.Action == "" {
+		return nil, fmt.Errorf("audit event tenant_id and action are required")
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -100,11 +116,18 @@ func (l *Logger) append(ctx context.Context, ev Event) (*store.AuditEntry, error
 
 // List returns audit entries filtered by f.
 func (l *Logger) List(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := l.ready(); err != nil {
+		return nil, err
+	}
 	return l.store.ListAudit(ctx, f)
 }
 
 // VerifyChain replays and checks every SHA-256 link in tenantID's audit log.
 func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerification, error) {
+	if err := l.ready(); err != nil {
+		return nil, err
+	}
+	tenantID = strings.TrimSpace(tenantID)
 	entries, err := l.store.ListAudit(ctx, store.Filter{TenantID: tenantID})
 	if err != nil {
 		return nil, err

@@ -8,8 +8,10 @@ import (
 )
 
 var (
-	reEmail   = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	reKEPhone = regexp.MustCompile(`(\+?254|0)(7|1)\d{8}\b`)
+	reEmail = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	// Separator-aware so formatted numbers ("0712-345-678", "+254 712 345 678",
+	// "0712.345.678") are masked too, not just the contiguous form.
+	reKEPhone = regexp.MustCompile(`(\+254|254|0)[\s.\-]?[71]\d{2}(?:[\s.\-]?\d{3}){2}\b`)
 	reKRAPIN  = regexp.MustCompile(`(?i)\b[AP]\d{9}[A-Z]\b`)
 	reKenID   = regexp.MustCompile(`\b\d{8}\b`)
 	reJWT     = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
@@ -29,6 +31,28 @@ var sensitiveKeys = map[string]bool{
 	"diagnosis": true, "body": true, "text": true, "message": true, "recipient": true,
 	"address": true, "cardnumber": true, "cvv": true, "accountnumber": true,
 	"dateofbirth": true, "dob": true,
+	"otpcode": true, "verificationcode": true, "confirmationcode": true, "otppin": true,
+	"secretkey": true, "authkey": true, "accesskey": true, "signature": true, "signkey": true,
+	"waid": true, "chatid": true, "deviceid": true, "sessionid": true,
+}
+
+// sensitiveKeySubstrings catch compound key names that an exact-match set
+// would miss ("session_token", "api_secret", "client_secret_key", ...).
+var sensitiveKeySubstrings = []string{"token", "secret", "password", "passphrase", "apikey", "privatekey", "credential"}
+
+// isSensitiveKey reports whether a map key names a value that must never be
+// stored in logs/audit details.
+func isSensitiveKey(k string) bool {
+	n := normalizeKey(k)
+	if sensitiveKeys[n] {
+		return true
+	}
+	for _, sub := range sensitiveKeySubstrings {
+		if strings.Contains(n, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeKey(k string) string {
@@ -53,25 +77,28 @@ func RedactString(s string) string {
 	return out
 }
 
+// maxRedactDepth bounds recursion so a cyclic or absurdly nested value
+// cannot overflow the stack.
+const maxRedactDepth = 24
+
 // RedactValue recursively redacts maps, slices, and strings.
 func RedactValue(v any) any {
+	return redactValue(v, 0)
+}
+
+func redactValue(v any, depth int) any {
+	if depth > maxRedactDepth {
+		return "[TRUNCATED]"
+	}
 	switch x := v.(type) {
 	case map[string]any:
-		return RedactMap(x)
+		return redactMap(x, depth)
 	case map[string]string:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			if sensitiveKeys[normalizeKey(k)] {
-				out[k] = "[REDACTED]"
-				continue
-			}
-			out[k] = RedactString(val)
-		}
-		return out
+		return redactStringMap(x)
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = RedactValue(item)
+			out[i] = redactValue(item, depth+1)
 		}
 		return out
 	case []string:
@@ -83,7 +110,13 @@ func RedactValue(v any) any {
 	case []map[string]any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = RedactMap(item)
+			out[i] = redactValue(item, depth+1)
+		}
+		return out
+	case []map[string]string:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactStringMap(item)
 		}
 		return out
 	case string:
@@ -93,18 +126,34 @@ func RedactValue(v any) any {
 	}
 }
 
+func redactStringMap(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, val := range m {
+		if isSensitiveKey(k) {
+			out[k] = "[REDACTED]"
+			continue
+		}
+		out[k] = RedactString(val)
+	}
+	return out
+}
+
 // RedactMap returns a sanitized deep copy of m safe for immutable audit storage.
 func RedactMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return nil
 	}
+	return redactMap(m, 0)
+}
+
+func redactMap(m map[string]any, depth int) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if sensitiveKeys[normalizeKey(k)] {
+		if isSensitiveKey(k) {
 			out[k] = "[REDACTED]"
 			continue
 		}
-		out[k] = RedactValue(v)
+		out[k] = redactValue(v, depth+1)
 	}
 	return out
 }

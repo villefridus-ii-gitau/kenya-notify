@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"sync"
@@ -53,9 +54,35 @@ func New(col CollectionStore) *Store { return &Store{col: col} }
 // NewMemoryStore constructs an isolated in-memory Store.
 func NewMemoryStore() *Store { return New(newMemCol()) }
 
-func (s *Store) Migrate(context.Context) error { return nil }
-func (s *Store) Close() error                  { return s.col.Close() }
-func (s *Store) DriverInfo() string            { return "nosql:" + s.col.Name() }
+func (s *Store) ready() error {
+	if s == nil || s.col == nil {
+		return fmt.Errorf("nosql store is not configured (nil collection store)")
+	}
+	return nil
+}
+
+func checkFilter(f store.Filter) error {
+	if f.Limit < 0 || f.Offset < 0 {
+		return fmt.Errorf("limit and offset must not be negative (got limit=%d offset=%d)", f.Limit, f.Offset)
+	}
+	return nil
+}
+
+func (s *Store) Migrate(context.Context) error { return s.ready() }
+
+func (s *Store) Close() error {
+	if s == nil || s.col == nil {
+		return nil
+	}
+	return s.col.Close()
+}
+
+func (s *Store) DriverInfo() string {
+	if s == nil || s.col == nil {
+		return "nosql:<nil>"
+	}
+	return "nosql:" + s.col.Name()
+}
 
 // indexList reads a JSON array index. Helpers below require s.mu to be held.
 func (s *Store) indexList(ctx context.Context, col, key string) ([]string, error) {
@@ -112,6 +139,12 @@ func providerRefs(m *store.Message) []string {
 }
 
 func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if m == nil {
+		return fmt.Errorf("message is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveMessage(ctx, m)
@@ -119,6 +152,12 @@ func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
 
 // InsertMessage reserves a message ID within this Store instance.
 func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	if m == nil {
+		return false, fmt.Errorf("message is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.loadMessage(ctx, m.TenantID, m.ID)
@@ -134,6 +173,12 @@ func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, erro
 
 // UpdateMessageIfCurrent changes a message when its status and schedule still match.
 func (s *Store) UpdateMessageIfCurrent(ctx context.Context, before, after *store.Message) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	if before == nil || after == nil {
+		return false, fmt.Errorf("before and after messages are required")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if before.ID != after.ID || before.TenantID != after.TenantID {
@@ -217,6 +262,9 @@ func (s *Store) loadMessageKey(ctx context.Context, key string) (*store.Message,
 }
 
 func (s *Store) GetMessage(ctx context.Context, tenantID, id string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	m, err := s.loadMessage(ctx, tenantID, id)
@@ -243,6 +291,9 @@ func (s *Store) scanMessages(ctx context.Context, match func(*store.Message) boo
 }
 
 func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -266,6 +317,9 @@ func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key st
 }
 
 func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	if providerMsgID == "" {
 		return nil, store.ErrNotFound
 	}
@@ -287,6 +341,9 @@ func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string
 }
 
 func (s *Store) GetProviderMessage(ctx context.Context, tenantID, provider, providerMsgID string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	match := func(m *store.Message) bool {
@@ -340,6 +397,12 @@ func (s *Store) messageKeys(ctx context.Context, tenantID string) ([]string, err
 }
 
 func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if err := checkFilter(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	keys, err := s.messageKeys(ctx, f.TenantID)
@@ -392,6 +455,12 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 }
 
 func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if t == nil {
+		return fmt.Errorf("template is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := t.TenantID + "::" + t.Code
@@ -416,6 +485,9 @@ func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
 }
 
 func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b, err := s.col.Get(ctx, colTemplates, tenantID+"::"+code)
@@ -433,6 +505,9 @@ func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.
 }
 
 func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.col.List(ctx, colTemplates)
@@ -451,6 +526,12 @@ func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Te
 }
 
 func (s *Store) SaveOptOut(ctx context.Context, r *store.OptOutRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("opt-out record is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, _ := json.Marshal(r)
@@ -471,6 +552,9 @@ func (s *Store) SaveOptOut(ctx context.Context, r *store.OptOutRecord) error {
 }
 
 func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*store.OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	list, err := s.ListOptOuts(ctx, tenantID, recipient)
 	if err != nil {
 		return nil, err
@@ -491,6 +575,9 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 }
 
 func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*store.OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var keys, recipientKeys []string
@@ -543,6 +630,12 @@ func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, ev *store.WebhookEvent) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if ev == nil {
+		return fmt.Errorf("webhook event is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := json.Marshal(ev)
@@ -553,6 +646,12 @@ func (s *Store) SaveWebhookEvent(ctx context.Context, ev *store.WebhookEvent) er
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if entry == nil {
+		return fmt.Errorf("audit entry is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	head, err := s.lastAudit(ctx, entry.TenantID)
@@ -573,6 +672,12 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if err := checkFilter(f); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.listAudit(ctx, f)
@@ -603,6 +708,9 @@ func (s *Store) listAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.lastAudit(ctx, tenantID)

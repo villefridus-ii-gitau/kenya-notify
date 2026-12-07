@@ -261,7 +261,24 @@ func OpenContext(ctx context.Context, dialect Dialect, dsn string, opts Options)
 	return &Store{db: db, opts: cleanOpts, ownsDB: true}, nil
 }
 
+func (s *Store) ready() error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("sql store is not configured (nil *sql.DB)")
+	}
+	return nil
+}
+
+func checkFilter(f store.Filter) error {
+	if f.Limit < 0 || f.Offset < 0 {
+		return fmt.Errorf("limit and offset must not be negative (got limit=%d offset=%d)", f.Limit, f.Offset)
+	}
+	return nil
+}
+
 func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
 	if s.ownsDB && s.db != nil {
 		return s.db.Close()
 	}
@@ -269,6 +286,9 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) DriverInfo() string {
+	if s == nil || s.db == nil {
+		return "sql:<nil>"
+	}
 	info := fmt.Sprintf("sql:%s(prefix=%s,shared=%v)", s.opts.Dialect, s.opts.TablePrefix, !s.ownsDB)
 	if s.opts.SchemaName != "" {
 		info += "(schema=" + s.opts.SchemaName + ")"
@@ -292,6 +312,9 @@ func (s *Store) ph(idx int) string {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if s.opts.SchemaName != "" && s.opts.Dialect == DialectPostgres {
 		if _, err := s.db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+s.opts.SchemaName); err != nil {
 			return err
@@ -560,6 +583,9 @@ func messageValues(m *store.Message) ([]any, error) {
 
 // DiscoverTables lists tables visible in the connected database.
 func (s *Store) DiscoverTables(ctx context.Context) ([]string, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	var q string
 	switch s.opts.Dialect {
 	case DialectSQLite:
@@ -616,6 +642,12 @@ func (s *Store) loadPayloads(ctx context.Context, base string, where string, arg
 }
 
 func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if m == nil {
+		return fmt.Errorf("message is nil")
+	}
 	vals, err := messageValues(m)
 	if err != nil {
 		return err
@@ -625,6 +657,12 @@ func (s *Store) SaveMessage(ctx context.Context, m *store.Message) error {
 
 // InsertMessage persists a delivery reservation without replacing an existing row.
 func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	if m == nil {
+		return false, fmt.Errorf("message is nil")
+	}
 	vals, err := messageValues(m)
 	if err != nil {
 		return false, err
@@ -643,6 +681,12 @@ func (s *Store) InsertMessage(ctx context.Context, m *store.Message) (bool, erro
 // UpdateMessageIfCurrent applies a state transition while the original status
 // and schedule still match.
 func (s *Store) UpdateMessageIfCurrent(ctx context.Context, before, after *store.Message) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	if before == nil || after == nil {
+		return false, fmt.Errorf("before and after messages are required")
+	}
 	if before.ID != after.ID || before.TenantID != after.TenantID {
 		return false, fmt.Errorf("message identity changed during update")
 	}
@@ -668,6 +712,9 @@ func rowChanged(result stdsql.Result, err error) (bool, error) {
 }
 
 func (s *Store) GetMessage(ctx context.Context, tenantID, id string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("messages"), s.ph(1)), tenantID+"::"+id)
 	var p string
 	if err := row.Scan(&p); err != nil {
@@ -687,6 +734,9 @@ func (s *Store) GetMessage(ctx context.Context, tenantID, id string) (*store.Mes
 }
 
 func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	if key == "" {
 		return nil, store.ErrNotFound
 	}
@@ -698,6 +748,9 @@ func (s *Store) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key st
 
 // GetProviderMessage locates a successful dispatch without scanning unrelated messages.
 func (s *Store) GetProviderMessage(ctx context.Context, tenantID, provider, providerMsgID string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE provider_ref=%s AND tenant_id=%s`, s.table("messages"), s.ph(1), s.ph(2))
 	return s.findMessage(ctx, q, []any{providerMsgID, tenantID}, func(m *store.Message) bool {
 		return m.TenantID == tenantID && m.Provider == provider && m.ProviderMessageID == providerMsgID
@@ -738,6 +791,9 @@ func scanMessage(rows *stdsql.Rows) (*store.Message, error) {
 }
 
 func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string) (*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	if providerMsgID == "" {
 		return nil, store.ErrNotFound
 	}
@@ -768,6 +824,12 @@ func (s *Store) GetMessageByProviderID(ctx context.Context, providerMsgID string
 }
 
 func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if err := checkFilter(f); err != nil {
+		return nil, err
+	}
 	var clauses []string
 	var args []any
 	add := func(format string, v ...any) {
@@ -836,6 +898,12 @@ func (s *Store) ListMessages(ctx context.Context, f store.Filter) ([]*store.Mess
 }
 
 func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if t == nil {
+		return fmt.Errorf("template is nil")
+	}
 	raw, err := json.Marshal(t)
 	if err != nil {
 		return err
@@ -875,6 +943,9 @@ func (s *Store) SaveTemplate(ctx context.Context, t *store.Template) error {
 }
 
 func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	row := s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT payload FROM %s WHERE id=%s`, s.table("templates"), s.ph(1)), tenantID+"::"+code)
 	var p string
 	if err := row.Scan(&p); err != nil {
@@ -894,6 +965,9 @@ func (s *Store) GetTemplate(ctx context.Context, tenantID, code string) (*store.
 }
 
 func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	where, args := "", []any(nil)
 	if tenantID != "" {
 		where, args = "tenant_id="+s.ph(1), []any{tenantID}
@@ -914,6 +988,12 @@ func (s *Store) ListTemplates(ctx context.Context, tenantID string) ([]*store.Te
 }
 
 func (s *Store) SaveOptOut(ctx context.Context, r *store.OptOutRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("opt-out record is nil")
+	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -924,6 +1004,9 @@ func (s *Store) SaveOptOut(ctx context.Context, r *store.OptOutRecord) error {
 }
 
 func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*store.OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	list, err := s.ListOptOuts(ctx, tenantID, recipient)
 	if err != nil {
 		return nil, err
@@ -944,6 +1027,9 @@ func (s *Store) GetActiveOptOut(ctx context.Context, tenantID, recipient, channe
 }
 
 func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*store.OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	var clauses []string
 	var args []any
 	canonical := phone.RecipientForms(recipient)[0]
@@ -973,10 +1059,22 @@ func (s *Store) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]
 }
 
 func (s *Store) SaveWebhookEvent(ctx context.Context, ev *store.WebhookEvent) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if ev == nil {
+		return fmt.Errorf("webhook event is nil")
+	}
 	return s.upsertRow(ctx, "webhooks", ev.TenantID+"::"+ev.ID, ev.TenantID, ev.ExternalID, ev)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if entry == nil {
+		return fmt.Errorf("audit entry is nil")
+	}
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -991,6 +1089,12 @@ func (s *Store) AppendAudit(ctx context.Context, entry *store.AuditEntry) error 
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if err := checkFilter(f); err != nil {
+		return nil, err
+	}
 	tbl := s.table("audit_log")
 	q := "SELECT payload FROM " + tbl
 	var args []any
@@ -1030,6 +1134,9 @@ func (s *Store) ListAudit(ctx context.Context, f store.Filter) ([]*store.AuditEn
 }
 
 func (s *Store) LastAudit(ctx context.Context, tenantID string) (*store.AuditEntry, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	tbl := s.table("audit_log")
 	q := fmt.Sprintf(`SELECT payload FROM %s WHERE tenant_id=%s ORDER BY seq DESC LIMIT 1`, tbl, s.ph(1))
 	row := s.db.QueryRowContext(ctx, q, tenantID)

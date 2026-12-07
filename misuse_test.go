@@ -4,11 +4,17 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	kn "github.com/villefridus-ii-gitau/kenya-notify"
+	"github.com/villefridus-ii-gitau/kenya-notify/audit"
+	"github.com/villefridus-ii-gitau/kenya-notify/compliance"
+	"github.com/villefridus-ii-gitau/kenya-notify/jurisdiction"
 	"github.com/villefridus-ii-gitau/kenya-notify/notify"
 	"github.com/villefridus-ii-gitau/kenya-notify/provider"
+	"github.com/villefridus-ii-gitau/kenya-notify/redaction"
 	"github.com/villefridus-ii-gitau/kenya-notify/store"
+	"github.com/villefridus-ii-gitau/kenya-notify/store/nosql"
 	sqlstore "github.com/villefridus-ii-gitau/kenya-notify/store/sql"
 )
 
@@ -70,5 +76,146 @@ func TestMisuseHubAndDialectValidation(t *testing.T) {
 	}
 	if _, err := sqlstore.Open("postgre", "postgres://u:p@[broken", sqlstore.Options{}); err == nil || !strings.Contains(err.Error(), `did you mean "postgres"`) {
 		t.Fatalf("dialect typo hint: %v", err)
+	}
+}
+
+func TestMisuseComplianceChannels(t *testing.T) {
+	ctx := context.Background()
+	g := compliance.NewGuard(nosql.NewMemoryStore(), nil, 0)
+	if _, err := g.RecordOptOut(ctx, "t", "0712345678", "smss", "STOP", ""); err == nil || !strings.Contains(err.Error(), `did you mean "sms"`) {
+		t.Fatalf("record typo channel: %v", err)
+	}
+	if _, _, err := g.IsOptedOut(ctx, "t", "0712345678", "smss"); err == nil {
+		t.Fatal("IsOptedOut typo channel should error, not silently report false")
+	}
+	if _, err := g.RecordOptOut(ctx, "t", "0712345678", "SMS", "STOP", ""); err != nil {
+		t.Fatalf("uppercase channel should normalize: %v", err)
+	}
+	if err := g.RemoveOptOut(ctx, "t", "0712345678", "smss"); err == nil {
+		t.Fatal("RemoveOptOut typo channel should error instead of pretending success")
+	}
+	if err := g.RemoveOptOut(ctx, "t", "0712345678", "sms"); err != nil {
+		t.Fatal(err)
+	}
+	opted, _, err := g.IsOptedOut(ctx, "t", "0712345678", "sms")
+	if err != nil || opted {
+		t.Fatalf("after valid revoke opted=%v err=%v", opted, err)
+	}
+	if ok, _ := compliance.IsStopKeyword("STOP🛑"); !ok {
+		t.Fatal("STOP with trailing emoji not detected")
+	}
+	var nilGuard *compliance.Guard
+	if _, err := nilGuard.RecordOptOut(ctx, "t", "0712345678", "sms", "STOP", ""); err == nil {
+		t.Fatal("nil guard should error")
+	}
+	if _, err := g.CheckDispatch(ctx, nil, "0712345678", store.ChannelSMS, time.Now(), false); err == nil {
+		t.Fatal("CheckDispatch nil message should error")
+	}
+}
+
+func TestMisuseRedactionLeaks(t *testing.T) {
+	for _, s := range []string{"call 0712-345-678 now", "|+254 712 345 678|", "num 0712.345.678", "x +254-112-345-678 y"} {
+		out := redaction.RedactString(s)
+		if strings.ContainsAny(out, "712345678") && !strings.Contains(out, "[REDACTED_PHONE]") {
+			t.Fatalf("phone not redacted in %q -> %q", s, out)
+		}
+		if strings.Contains(out, "345") && strings.Contains(out, "712") {
+			t.Fatalf("separated phone leaked in %q -> %q", s, out)
+		}
+	}
+	out := redaction.RedactMap(map[string]any{
+		"otp_code": "482910", "session_token": "abc", "verification_code": "123456",
+		"note": "code 482910 for +254799001122",
+	})
+	for _, k := range []string{"otp_code", "session_token", "verification_code"} {
+		if out[k] != "[REDACTED]" {
+			t.Fatalf("key %s leaked: %v", k, out[k])
+		}
+	}
+	// Cyclic values terminate instead of overflowing the stack.
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	_ = redaction.RedactMap(cyclic)
+	// []map[string]string is redacted like other containers.
+	v := redaction.RedactValue([]map[string]string{{"token": "abc", "msg": "hi 0712345678"}})
+	s := strings.TrimSpace(strings.Repeat("", 0) + sprintAny(v))
+	if strings.Contains(s, "abc") && !strings.Contains(s, "REDACTED") {
+		t.Fatalf("[]map[string]string leaked: %s", s)
+	}
+}
+
+func sprintAny(v any) string {
+	m, _ := v.([]any)
+	if len(m) == 0 {
+		return ""
+	}
+	first, _ := m[0].(map[string]any)
+	parts := make([]string, 0, len(first))
+	for k, val := range first {
+		parts = append(parts, k+"="+val.(string))
+	}
+	return strings.Join(parts, ",")
+}
+
+func TestMisuseStoresAndRegistriesNilSafety(t *testing.T) {
+	ctx := context.Background()
+	// NoSQL store wrapping a nil collection.
+	bad := nosql.New(nil)
+	if err := bad.SaveMessage(ctx, nil); err == nil {
+		t.Fatal("nosql SaveMessage(nil) should error")
+	}
+	mem := nosql.NewMemoryStore()
+	if err := mem.SaveMessage(ctx, nil); err == nil {
+		t.Fatal("memory SaveMessage(nil) should error")
+	}
+	if _, err := mem.ListMessages(ctx, store.Filter{Limit: -1}); err == nil {
+		t.Fatal("negative limit should error")
+	}
+	if err := nosql.New(nil).Close(); err != nil {
+		t.Fatal("nil-col Close should be a no-op")
+	}
+	_ = nosql.New(nil).DriverInfo()
+	// SQL zero store.
+	var sqlZero sqlstore.Store
+	if err := sqlZero.SaveMessage(ctx, nil); err == nil {
+		t.Fatal("sql zero SaveMessage should error")
+	}
+	if err := sqlZero.Close(); err != nil {
+		t.Fatal("sql zero Close should be a no-op")
+	}
+	_ = sqlZero.DriverInfo()
+	// SplitStore with no primary.
+	var split store.SplitStore
+	if err := split.SaveMessage(ctx, &store.Message{}); err == nil {
+		t.Fatal("split nil primary should error")
+	}
+	_ = split.DriverInfo()
+	// Audit logger with nil store / empty tenant.
+	if _, err := audit.NewLogger(nil).Record(ctx, audit.Event{TenantID: "t", Action: "a"}); err == nil {
+		t.Fatal("nil-store audit Record should error")
+	}
+	lg := audit.NewLogger(nosql.NewMemoryStore())
+	if _, err := lg.Record(ctx, audit.Event{Action: "a"}); err == nil {
+		t.Fatal("empty-tenant audit Record should error")
+	}
+	var nilLogger *audit.Logger
+	if _, err := nilLogger.Record(ctx, audit.Event{}); err == nil {
+		t.Fatal("nil audit Logger should error")
+	}
+	// Jurisdiction nil registry and empty channel.
+	var nilReg *jurisdiction.Registry
+	if _, err := nilReg.Get("KE"); err == nil {
+		t.Fatal("nil registry Get should error")
+	}
+	reg, err := jurisdiction.NewDefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ke, _ := reg.Get("ke")
+	if err := ke.Validate("", "ACME", 1); err == nil || !strings.Contains(err.Error(), "SMS") {
+		t.Fatalf("empty channel validate: %v", err)
+	}
+	if err := ke.Validate("carrier_pigeon", "ACME", 1); err == nil || !strings.Contains(err.Error(), "allowed") {
+		t.Fatalf("bad channel validate: %v", err)
 	}
 }

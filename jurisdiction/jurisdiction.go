@@ -50,6 +50,12 @@ func (a adapter) Validate(channel, senderID string, parts int) error {
 		return fmt.Errorf("message exceeds %d parts in %s", a.rules.MaxParts, a.code)
 	}
 	channel = strings.ToUpper(strings.TrimSpace(channel))
+	if channel == "" {
+		if len(a.rules.AllowedChannels) > 0 {
+			return fmt.Errorf("channel is required (allowed in %s: %s)", a.code, strings.Join(a.rules.AllowedChannels, ", "))
+		}
+		return fmt.Errorf("channel is required")
+	}
 	if len(a.rules.AllowedChannels) > 0 {
 		allowed := false
 		for _, ch := range a.rules.AllowedChannels {
@@ -59,7 +65,7 @@ func (a adapter) Validate(channel, senderID string, parts int) error {
 			}
 		}
 		if !allowed {
-			return fmt.Errorf("channel %s is not allowed in %s", channel, a.code)
+			return fmt.Errorf("channel %s is not allowed in %s (allowed: %s)", channel, a.code, strings.Join(a.rules.AllowedChannels, ", "))
 		}
 	}
 	if a.rules.RequireSenderID && strings.TrimSpace(senderID) == "" {
@@ -72,6 +78,9 @@ func (a adapter) Validate(channel, senderID string, parts int) error {
 func NewAdapter(code string, rules Rules) (Adapter, error) {
 	if strings.TrimSpace(code) == "" || rules.MaxParts <= 0 {
 		return nil, errors.New("code and positive MaxParts are required")
+	}
+	if strings.ContainsAny(code, " \t\r\n") {
+		return nil, fmt.Errorf("country code %q must not contain whitespace", code)
 	}
 	rules.AllowedChannels = slices.Clone(rules.AllowedChannels)
 	return adapter{code: strings.ToUpper(strings.TrimSpace(code)), rules: rules}, nil
@@ -86,7 +95,7 @@ type Registry struct {
 func NewRegistry() *Registry { return &Registry{adapters: make(map[string]Adapter)} }
 
 func (r *Registry) Register(a Adapter) error {
-	if a == nil {
+	if r == nil || a == nil {
 		return errors.New("adapter and code are required")
 	}
 	code := strings.ToUpper(strings.TrimSpace(a.Code()))
@@ -106,6 +115,9 @@ func (r *Registry) Register(a Adapter) error {
 }
 
 func (r *Registry) Get(code string) (Adapter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownJurisdiction, code)
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	a, ok := r.adapters[strings.ToUpper(strings.TrimSpace(code))]

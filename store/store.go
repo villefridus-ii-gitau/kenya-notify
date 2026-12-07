@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // ErrNotFound is returned when a record does not exist.
@@ -65,7 +66,17 @@ type SplitStore struct {
 	Audit   Store
 }
 
+func (s *SplitStore) ready() error {
+	if s == nil || s.Primary == nil {
+		return fmt.Errorf("split store is not configured (nil primary store)")
+	}
+	return nil
+}
+
 func (s *SplitStore) Migrate(ctx context.Context) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if err := s.Primary.Migrate(ctx); err != nil {
 		return err
 	}
@@ -76,7 +87,13 @@ func (s *SplitStore) Migrate(ctx context.Context) error {
 }
 
 func (s *SplitStore) Close() error {
-	err := s.Primary.Close()
+	if s == nil {
+		return nil
+	}
+	var err error
+	if s.Primary != nil {
+		err = s.Primary.Close()
+	}
 	if s.Audit != nil && s.Audit != s.Primary {
 		if e2 := s.Audit.Close(); e2 != nil && err == nil {
 			err = e2
@@ -86,6 +103,9 @@ func (s *SplitStore) Close() error {
 }
 
 func (s *SplitStore) DriverInfo() string {
+	if s == nil || s.Primary == nil {
+		return "split(<nil>)"
+	}
 	if s.Audit == nil || s.Audit == s.Primary {
 		return s.Primary.DriverInfo()
 	}
@@ -93,56 +113,107 @@ func (s *SplitStore) DriverInfo() string {
 }
 
 func (s *SplitStore) SaveMessage(ctx context.Context, m *Message) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.Primary.SaveMessage(ctx, m)
 }
 func (s *SplitStore) GetMessage(ctx context.Context, tenantID, id string) (*Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.GetMessage(ctx, tenantID, id)
 }
 func (s *SplitStore) GetMessageByIdempotencyKey(ctx context.Context, tenantID, key string) (*Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.GetMessageByIdempotencyKey(ctx, tenantID, key)
 }
 func (s *SplitStore) GetMessageByProviderID(ctx context.Context, providerMsgID string) (*Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.GetMessageByProviderID(ctx, providerMsgID)
 }
 func (s *SplitStore) ListMessages(ctx context.Context, f Filter) ([]*Message, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.ListMessages(ctx, f)
 }
 func (s *SplitStore) SaveTemplate(ctx context.Context, t *Template) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.Primary.SaveTemplate(ctx, t)
 }
 func (s *SplitStore) GetTemplate(ctx context.Context, tenantID, code string) (*Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.GetTemplate(ctx, tenantID, code)
 }
 func (s *SplitStore) ListTemplates(ctx context.Context, tenantID string) ([]*Template, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.ListTemplates(ctx, tenantID)
 }
 func (s *SplitStore) SaveOptOut(ctx context.Context, r *OptOutRecord) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.Primary.SaveOptOut(ctx, r)
 }
 func (s *SplitStore) GetActiveOptOut(ctx context.Context, tenantID, recipient, channel string) (*OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.GetActiveOptOut(ctx, tenantID, recipient, channel)
 }
 func (s *SplitStore) ListOptOuts(ctx context.Context, tenantID, recipient string) ([]*OptOutRecord, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
 	return s.Primary.ListOptOuts(ctx, tenantID, recipient)
 }
 func (s *SplitStore) SaveWebhookEvent(ctx context.Context, ev *WebhookEvent) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	return s.Primary.SaveWebhookEvent(ctx, ev)
 }
 func (s *SplitStore) AppendAudit(ctx context.Context, entry *AuditEntry) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
 	if s.Audit != nil {
 		return s.Audit.AppendAudit(ctx, entry)
 	}
 	return s.Primary.AppendAudit(ctx, entry)
 }
 func (s *SplitStore) ListAudit(ctx context.Context, f Filter) ([]*AuditEntry, error) {
+	if s == nil {
+		return nil, fmt.Errorf("split store is not configured (nil primary store)")
+	}
 	if s.Audit != nil {
 		return s.Audit.ListAudit(ctx, f)
+	}
+	if err := s.ready(); err != nil {
+		return nil, err
 	}
 	return s.Primary.ListAudit(ctx, f)
 }
 func (s *SplitStore) LastAudit(ctx context.Context, tenantID string) (*AuditEntry, error) {
+	if s == nil {
+		return nil, fmt.Errorf("split store is not configured (nil primary store)")
+	}
 	if s.Audit != nil {
 		return s.Audit.LastAudit(ctx, tenantID)
+	}
+	if err := s.ready(); err != nil {
+		return nil, err
 	}
 	return s.Primary.LastAudit(ctx, tenantID)
 }

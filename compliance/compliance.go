@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/villefridus-ii-gitau/kenya-notify/audit"
 	"github.com/villefridus-ii-gitau/kenya-notify/internal/id"
 	"github.com/villefridus-ii-gitau/kenya-notify/phone"
+	"github.com/villefridus-ii-gitau/kenya-notify/provider"
 	"github.com/villefridus-ii-gitau/kenya-notify/store"
 )
 
@@ -43,8 +45,9 @@ func IsStopKeyword(text string) (bool, string) {
 	if fields := strings.Fields(first); len(fields) > 0 {
 		first = fields[0]
 	}
-	// Real inbound SMS often arrives as "STOP.", "TOKA!" or "STOP,".
-	first = strings.Trim(first, ".,!?;:()[]\"'")
+	// Real inbound SMS often arrives as "STOP.", "TOKA!" or "STOP🛑":
+	// trim any leading/trailing non-letters, not just ASCII punctuation.
+	first = strings.TrimFunc(first, func(r rune) bool { return !unicode.IsLetter(r) })
 	switch first {
 	case "STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "TOKA", "SIMAMA", "ACHA", "JIONDOE":
 		return true, first
@@ -76,18 +79,61 @@ func NextPermissibleWindowEAT(t time.Time) time.Time {
 	return time.Date(year, month, day, 7, 0, 0, 0, EastAfricaTime)
 }
 
+func (g *Guard) ready() error {
+	if g == nil || g.store == nil {
+		return fmt.Errorf("compliance guard is not configured (nil store)")
+	}
+	return nil
+}
+
+var optOutChannels = []string{"all", "sms", "whatsapp", "email", "push"}
+
+// normalizeOptOutChannel validates an opt-out channel spelling. An empty
+// channel resolves to "all", except when emptyMeansAll is false (revocation,
+// where empty keeps its "match every channel" meaning).
+func normalizeOptOutChannel(channel string, emptyMeansAll bool) (string, error) {
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		if emptyMeansAll {
+			return "all", nil
+		}
+		return "", nil
+	}
+	if ch == "all" || store.Channel(ch).Valid() {
+		return ch, nil
+	}
+	if hint := provider.SuggestNearest(ch, optOutChannels); hint != "" {
+		return "", fmt.Errorf("unknown opt-out channel %q; did you mean %q? (valid: %s)", channel, hint, strings.Join(optOutChannels, ", "))
+	}
+	return "", fmt.Errorf("unknown opt-out channel %q (valid: %s)", channel, strings.Join(optOutChannels, ", "))
+}
+
+func validateOptOutRecipient(recipient string) error {
+	if strings.ContainsFunc(recipient, unicode.IsControl) {
+		return fmt.Errorf("recipient must not contain control characters")
+	}
+	if len(recipient) > 512 {
+		return fmt.Errorf("recipient is too long (max 512 bytes)")
+	}
+	return nil
+}
+
 // RecordOptOut stores an active DPA §37 opt-out record.
 func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, keyword, reason string) (*store.OptOutRecord, error) {
+	if err := g.ready(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
 		return nil, fmt.Errorf("tenant_id and recipient are required")
 	}
-	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel == "" {
-		channel = "all"
+	if err := validateOptOutRecipient(recipient); err != nil {
+		return nil, err
 	}
-	if channel != "all" && !store.Channel(channel).Valid() {
-		return nil, fmt.Errorf("unknown opt-out channel")
+	normalized, err := normalizeOptOutChannel(channel, true)
+	if err != nil {
+		return nil, err
 	}
+	channel = normalized
 	rec := &store.OptOutRecord{
 		ID:        id.New("opt"),
 		TenantID:  tenantID,
@@ -113,10 +159,20 @@ func (g *Guard) RecordOptOut(ctx context.Context, tenantID, recipient, channel, 
 
 // RemoveOptOut revokes active opt-out records matching recipient & channel.
 func (g *Guard) RemoveOptOut(ctx context.Context, tenantID, recipient, channel string) error {
+	if err := g.ready(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
 		return fmt.Errorf("tenant_id and recipient are required")
 	}
-	channel = strings.ToLower(strings.TrimSpace(channel))
+	if err := validateOptOutRecipient(recipient); err != nil {
+		return err
+	}
+	normalized, err := normalizeOptOutChannel(channel, false)
+	if err != nil {
+		return err
+	}
+	channel = normalized
 	list, err := g.store.ListOptOuts(ctx, tenantID, phone.RecipientForms(recipient)[0])
 	if err != nil {
 		return err
@@ -136,14 +192,21 @@ func (g *Guard) RemoveOptOut(ctx context.Context, tenantID, recipient, channel s
 
 // IsOptedOut checks whether recipient has opted out for channel or all.
 func (g *Guard) IsOptedOut(ctx context.Context, tenantID, recipient, channel string) (bool, *store.OptOutRecord, error) {
+	if err := g.ready(); err != nil {
+		return false, nil, err
+	}
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(recipient) == "" {
 		return false, nil, fmt.Errorf("tenant_id and recipient are required")
 	}
-	recipient = phone.RecipientForms(recipient)[0]
-	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel == "" {
-		channel = "all"
+	if err := validateOptOutRecipient(recipient); err != nil {
+		return false, nil, err
 	}
+	normalized, err := normalizeOptOutChannel(channel, true)
+	if err != nil {
+		return false, nil, err
+	}
+	channel = normalized
+	recipient = phone.RecipientForms(recipient)[0]
 	rec, err := g.store.GetActiveOptOut(ctx, tenantID, recipient, channel)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -162,6 +225,9 @@ func (g *Guard) CheckSend(ctx context.Context, tenantID, recipient string, ch st
 
 // CheckDispatch rechecks a persisted message without counting it against its own rate limit.
 func (g *Guard) CheckDispatch(ctx context.Context, m *store.Message, recipient string, ch store.Channel, now time.Time, deferQuiet bool) (*time.Time, error) {
+	if m == nil {
+		return nil, fmt.Errorf("message is required")
+	}
 	return g.checkSend(ctx, m.TenantID, recipient, ch, m.Category, now, deferQuiet, m.ID)
 }
 

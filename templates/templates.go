@@ -141,6 +141,9 @@ func normalizeLocaleBodies(in map[string]string, isBody bool) (map[string]string
 var validCategories = []string{"transactional", "service", "marketing", "emergency"}
 
 func suggestCategory(v string) string {
+	if len(v) > 64 {
+		return ""
+	}
 	best, bestDist := "", 1<<30
 	for _, c := range validCategories {
 		d := levenshtein(v, c)

@@ -98,6 +98,8 @@ func TestMisuseEngineIsPanicProofAndHints(t *testing.T) {
 		{"tenant newline", SendRequest{TenantID: "gc\nk", Recipient: "0712345678", Body: "hi"}, "tenant_id"},
 		{"push token spaces", SendRequest{TenantID: "gck", Recipient: "tok1 tok2", Channel: store.ChannelPush, Body: "hi"}, "push recipient"},
 		{"template typo", SendRequest{TenantID: "gck", Recipient: "0712345678", TemplateCode: "otp_verfy", Vars: map[string]any{"code": "1"}}, "otp_verify"},
+		{"body and template both", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", TemplateCode: "otp_verify", Vars: map[string]any{"code": "1"}}, "not both"},
+		{"zero schedule", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", ScheduleAt: &time.Time{}}, "zero time"},
 		{"chan metadata", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: "hi", Metadata: map[string]any{"ch": make(chan int)}}, "metadata"},
 		{"huge body", SendRequest{TenantID: "gck", Recipient: "0712345678", Body: strings.Repeat("x", (1<<20)+1)}, "exceeds"},
 	}

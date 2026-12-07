@@ -97,6 +97,9 @@ func NormalizePrefix(prefix string) string {
 var routeCategories = []string{"system", "messages", "templates", "optouts", "webhooks", "audit"}
 
 func suggestCategory(v string) string {
+	if len(v) > 64 {
+		return ""
+	}
 	best, bestDist := "", 1<<30
 	for _, c := range routeCategories {
 		if d := levenshtein(v, c); d < bestDist {

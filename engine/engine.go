@@ -446,10 +446,16 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (*store.Message, err
 		normE164 = recipient
 	}
 
+	if req.ScheduleAt != nil && req.ScheduleAt.IsZero() {
+		return nil, fmt.Errorf("%w: schedule_at must not be the zero time (pass nil to send immediately, or a real future time)", ErrInvalidRequest)
+	}
 	subj := req.Subject
 	body := req.Body
 	loc := req.Locale
 	cat := req.Category
+	if req.TemplateCode != "" && strings.TrimSpace(req.Body) != "" {
+		return nil, fmt.Errorf("%w: provide either body or template_code, not both (body would be sent as-is and the template ignored; remove one)", ErrInvalidRequest)
+	}
 	if req.TemplateCode != "" {
 		tplSubj, tplBody, usedLoc, tplCat, err := e.templates.Render(ctx, req.TenantID, req.TemplateCode, loc, req.Vars)
 		if err != nil {

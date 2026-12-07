@@ -114,6 +114,9 @@ func detectDialect(db *stdsql.DB) Dialect {
 }
 
 func suggestDialect(v string) string {
+	if len(v) > 64 {
+		return ""
+	}
 	v = strings.ToLower(strings.TrimSpace(v))
 	best, bestDist := "", 1<<30
 	for _, c := range []string{"postgres", "postgresql", "mysql", "mariadb", "sqlite", "sqlite3"} {

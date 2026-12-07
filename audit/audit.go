@@ -138,6 +138,12 @@ func (l *Logger) VerifyChain(ctx context.Context, tenantID string) (*ChainVerifi
 	}
 	expectedPrev := "GENESIS"
 	for i, e := range entries {
+		if e == nil {
+			res.Valid = false
+			res.BrokenAtSequence = int64(i + 1)
+			res.Reason = fmt.Sprintf("missing audit entry at position %d", i+1)
+			return res, nil
+		}
 		wantSeq := int64(i + 1)
 		if e.Sequence != wantSeq {
 			res.Valid = false

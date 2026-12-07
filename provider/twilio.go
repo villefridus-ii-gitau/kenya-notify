@@ -41,6 +41,12 @@ func NewTwilioSMS(cfg TwilioConfig) (*TwilioSMS, error) {
 	if strings.TrimSpace(cfg.From) == "" {
 		return nil, configError(name, store.ChannelSMS, "From (Twilio number or messaging service SID) is required")
 	}
+	if cfg.StatusCallback != "" && !validEndpoint(cfg.StatusCallback) {
+		return nil, configError(name, store.ChannelSMS, "StatusCallback must be a public HTTPS URL (Twilio calls it from the internet; check for a missing scheme)")
+	}
+	if cfg.BaseURL != "" && !validEndpoint(cfg.BaseURL) {
+		return nil, configError(name, store.ChannelSMS, "BaseURL must use HTTPS or loopback HTTP")
+	}
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://api.twilio.com/2010-04-01/Accounts"
 	}
@@ -55,6 +61,9 @@ func (t *TwilioSMS) Channel() store.Channel { return store.ChannelSMS }
 
 // Send posts to /Accounts/{SID}/Messages.json using form-encoded parameters.
 func (t *TwilioSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(t.Name(), store.ChannelSMS, "message body is required", ErrRejected)
+	}
 	to, err := formatPhone(req.Recipient, "e164")
 	if err != nil {
 		return nil, &Error{Provider: t.Name(), Channel: store.ChannelSMS, Code: ErrInvalidRecipient, Message: redactedRecipientError(err), Cause: err}

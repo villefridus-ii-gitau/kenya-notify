@@ -40,9 +40,12 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 	if strings.TrimSpace(s.cfg.Endpoint) == "" {
 		return nil, configError(s.Name(), store.ChannelSMS, "Endpoint is required")
 	}
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(s.Name(), store.ChannelSMS, "message body is required", ErrRejected)
+	}
 	_, msisdn, _, err := phone.Normalize(req.Recipient)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Provider: s.Name(), Channel: store.ChannelSMS, Code: ErrInvalidRecipient, Message: redactedRecipientError(err), Cause: err}
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"sender":    s.cfg.SenderID,
@@ -65,7 +68,7 @@ func (s *SafaricomSMS) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 	defer resp.Body.Close()
 	raw, err := readResponse(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Provider: s.Name(), Channel: store.ChannelSMS, Code: ErrUpstream, Message: "could not read provider response", Cause: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, httpFailure(s.Name(), s.Channel(), resp.StatusCode, raw)

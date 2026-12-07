@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/villefridus-ii-gitau/kenya-notify/phone"
 	"github.com/villefridus-ii-gitau/kenya-notify/store"
@@ -73,19 +74,35 @@ func NewWhatsAppCloudValidated(cfg WhatsAppConfig) (*WhatsAppCloud, error) {
 
 func (w *WhatsAppCloud) validate() error {
 	var issues []string
-	if strings.TrimSpace(w.cfg.PhoneNumberID) == "" {
+	phoneID := strings.TrimSpace(w.cfg.PhoneNumberID)
+	if phoneID == "" {
 		issues = append(issues, "PhoneNumberID is required")
+	} else if !isAllDigits(phoneID) {
+		issues = append(issues, fmt.Sprintf("PhoneNumberID %q must be numeric only (it is the digits-only ID from Meta Business settings, not a phone number or token)", phoneID))
 	}
 	if strings.TrimSpace(w.cfg.AccessToken) == "" {
 		issues = append(issues, "AccessToken (Meta API key) is required")
+	} else if strings.ContainsFunc(w.cfg.AccessToken, func(r rune) bool { return r == ' ' || r == '\t' || r == '\r' || r == '\n' }) {
+		issues = append(issues, "AccessToken contains whitespace (it was probably copied with surrounding text or a line break; paste only the token itself)")
 	}
 	if !validEndpoint(w.cfg.BaseURL) {
 		issues = append(issues, "BaseURL must use HTTPS or loopback HTTP")
+	} else if strings.HasSuffix(strings.TrimRight(strings.TrimSpace(w.cfg.BaseURL), "/"), "/messages") {
+		issues = append(issues, "BaseURL must not end with /messages (the phone-number ID and /messages path are appended automatically)")
 	}
 	if len(issues) > 0 {
 		return configError(w.Name(), store.ChannelWhatsApp, strings.Join(issues, "; "))
 	}
 	return nil
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func (w *WhatsAppCloud) Name() string           { return "whatsapp_cloud" }
@@ -116,6 +133,9 @@ func (w *WhatsAppCloud) SendWithOptions(ctx context.Context, req DispatchRequest
 	}
 
 	switch {
+	case opts.Template != nil && strings.TrimSpace(opts.Template.Name) == "":
+		return nil, configError(w.Name(), store.ChannelWhatsApp, "template name is required when sending a WhatsApp template (got an empty Template.Name; falling back to plain text would fail outside the 24-hour window)")
+
 	case opts.Template != nil && strings.TrimSpace(opts.Template.Name) != "":
 		lang := opts.Template.Language
 		if lang == "" {
@@ -138,10 +158,22 @@ func (w *WhatsAppCloud) SendWithOptions(ctx context.Context, req DispatchRequest
 		payload["template"] = tpl
 
 	case len(opts.Buttons) > 0:
+		if len(opts.Buttons) > 3 {
+			return nil, configError(w.Name(), store.ChannelWhatsApp, fmt.Sprintf("WhatsApp quick-reply supports at most 3 buttons (got %d); remove the extras instead of having them silently dropped", len(opts.Buttons)))
+		}
+		if strings.TrimSpace(req.Body) == "" {
+			return nil, rejection(w.Name(), store.ChannelWhatsApp, "message body is required for an interactive WhatsApp message", ErrRejected)
+		}
+		if utf8.RuneCountInString(req.Body) > 1024 {
+			return nil, configError(w.Name(), store.ChannelWhatsApp, "interactive WhatsApp body text exceeds the 1024 character limit")
+		}
 		buttons := make([]map[string]any, 0, 3)
 		for i, label := range opts.Buttons {
-			if i >= 3 {
-				break
+			if strings.TrimSpace(label) == "" {
+				return nil, configError(w.Name(), store.ChannelWhatsApp, fmt.Sprintf("button %d label is blank; WhatsApp requires a title for every button", i+1))
+			}
+			if utf8.RuneCountInString(label) > 20 {
+				return nil, configError(w.Name(), store.ChannelWhatsApp, fmt.Sprintf("button %d label %q exceeds WhatsApp's 20 character title limit", i+1, label))
 			}
 			buttons = append(buttons, map[string]any{"type": "reply", "reply": map[string]any{"id": strconv.Itoa(i + 1), "title": label}})
 		}
@@ -153,6 +185,12 @@ func (w *WhatsAppCloud) SendWithOptions(ctx context.Context, req DispatchRequest
 		}
 
 	default:
+		if strings.TrimSpace(req.Body) == "" {
+			return nil, rejection(w.Name(), store.ChannelWhatsApp, "message body is required", ErrRejected)
+		}
+		if utf8.RuneCountInString(req.Body) > 4096 {
+			return nil, configError(w.Name(), store.ChannelWhatsApp, "WhatsApp text body exceeds the 4096 character limit; split the message or use a template")
+		}
 		text := map[string]any{"body": req.Body, "preview_url": opts.PreviewURL}
 		payload["type"] = "text"
 		payload["text"] = text

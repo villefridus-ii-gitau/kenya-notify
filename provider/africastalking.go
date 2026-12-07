@@ -50,6 +50,9 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 	if strings.TrimSpace(a.cfg.APIKey) == "" {
 		return nil, configError(a.Name(), store.ChannelSMS, "APIKey is required")
 	}
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(a.Name(), a.Channel(), "message body is required", ErrRejected)
+	}
 	e164, _, _, err := phone.Normalize(req.Recipient)
 	if err != nil {
 		return nil, &Error{Provider: a.Name(), Channel: a.Channel(), Code: ErrInvalidRecipient, Message: "invalid Kenyan phone number", Cause: err}
@@ -78,7 +81,7 @@ func (a *AfricasTalkingSMS) Send(ctx context.Context, req DispatchRequest) (*Dis
 	defer resp.Body.Close()
 	raw, err := readResponse(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Provider: a.Name(), Channel: a.Channel(), Code: ErrUpstream, Message: "could not read provider response", Cause: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, httpFailure(a.Name(), a.Channel(), resp.StatusCode, raw)

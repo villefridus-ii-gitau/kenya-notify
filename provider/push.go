@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/villefridus-ii-gitau/kenya-notify/store"
@@ -34,6 +35,12 @@ func (p *PushProvider) Name() string           { return "fcm_push" }
 func (p *PushProvider) Channel() store.Channel { return store.ChannelPush }
 
 func (p *PushProvider) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
+	if strings.TrimSpace(req.Recipient) == "" {
+		return nil, rejection(p.Name(), p.Channel(), "push recipient token is required", ErrInvalidRecipient)
+	}
+	if strings.TrimSpace(req.Body) == "" && strings.TrimSpace(req.Subject) == "" && len(req.Metadata) == 0 {
+		return nil, rejection(p.Name(), p.Channel(), "push notification requires a title/body or data payload", ErrRejected)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"message": map[string]any{
 			"token": req.Recipient,
@@ -62,7 +69,7 @@ func (p *PushProvider) Send(ctx context.Context, req DispatchRequest) (*Dispatch
 	defer resp.Body.Close()
 	raw, err := readResponse(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Provider: p.Name(), Channel: p.Channel(), Code: ErrUpstream, Message: "could not read provider response", Cause: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, httpFailure(p.Name(), p.Channel(), resp.StatusCode, raw)

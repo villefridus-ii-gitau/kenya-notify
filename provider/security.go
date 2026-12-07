@@ -67,7 +67,37 @@ func newHTTPRequest(ctx context.Context, method, endpoint string, body io.Reader
 	if !validEndpoint(endpoint) {
 		return nil, fmt.Errorf("provider endpoint must use HTTPS or loopback HTTP and have no URL credentials")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return http.NewRequestWithContext(ctx, method, endpoint, body)
+}
+
+// validHeaderField reports whether name is a syntactically valid HTTP header
+// name and value carries no CR/LF (header injection). Used to reject
+// misconfigured custom headers at construction time.
+func validHeaderField(name, value string) bool {
+	if name == "" || strings.ContainsAny(value, "\r\n") {
+		return false
+	}
+	for _, r := range name {
+		if !isTokenChar(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenChar(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	switch r {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 // SignSharedSecret computes a "sha256=<hex>" HMAC-SHA256 signature.

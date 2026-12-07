@@ -75,6 +75,8 @@ type GenericSMS struct {
 
 // NewGenericSMS validates cfg and returns a ready provider.
 func NewGenericSMS(cfg GenericSMSConfig) (*GenericSMS, error) {
+	cfg.Format = PayloadFormat(strings.ToLower(strings.TrimSpace(string(cfg.Format))))
+	cfg.PhoneFormat = strings.ToLower(strings.TrimSpace(cfg.PhoneFormat))
 	p := &GenericSMS{cfg: cfg}
 	if err := p.validate(); err != nil {
 		return nil, err
@@ -125,6 +127,11 @@ func (g *GenericSMS) validate() error {
 	default:
 		return configError(g.cfg.Name, store.ChannelSMS, fmt.Sprintf("unsupported phone format %q", g.cfg.PhoneFormat))
 	}
+	for name, value := range g.cfg.Headers {
+		if !validHeaderField(name, value) {
+			return configError(g.cfg.Name, store.ChannelSMS, fmt.Sprintf("invalid custom header %q (header names must be HTTP tokens and values must not contain newlines)", name))
+		}
+	}
 	if g.cfg.MessageField == "" && !hasPlaceholder(g.cfg.Fields, "{message}") {
 		return configError(g.cfg.Name, store.ChannelSMS, "MessageField or a field containing {message} is required")
 	}
@@ -150,6 +157,9 @@ func (g *GenericSMS) Channel() store.Channel { return store.ChannelSMS }
 func (g *GenericSMS) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
 	if err := g.validate(); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(g.cfg.Name, store.ChannelSMS, "message body is required", ErrRejected)
 	}
 	recipient, err := formatPhone(req.Recipient, g.cfg.PhoneFormat)
 	if err != nil {

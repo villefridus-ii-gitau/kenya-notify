@@ -155,13 +155,13 @@ func LookupCatalog(name string) (CatalogEntry, bool) {
 // providerAliases maps colloquial or abbreviated names to canonical entries.
 var providerAliases = map[string]string{
 	"at": "africastalking", "africastalkingsms": "africastalking",
-	"safaricom": "safaricom_sms", "textsmske": "textsms",
+	"safaricom": "safaricom_sms", "saf": "safaricom_sms", "textsmske": "textsms", "textsmskenya": "textsms",
 	"celcomafrica": "celcom", "mobilesasa": "mobilesasa",
 	"zoho": "zoho_mail", "zohomail": "zoho_mail",
-	"whatsapp": "whatsapp_cloud", "whatsappcloud": "whatsapp_cloud",
-	"meta": "whatsapp_cloud", "metawhatsapp": "whatsapp_cloud", "waba": "whatsapp_cloud",
+	"whatsapp": "whatsapp_cloud", "whatsappcloud": "whatsapp_cloud", "whatsappbusiness": "whatsapp_cloud",
+	"meta": "whatsapp_cloud", "metawhatsapp": "whatsapp_cloud", "metacloud": "whatsapp_cloud", "waba": "whatsapp_cloud",
 	"twiliosms": "twilio", "generic": "generic_sms", "httpsms": "generic_sms",
-	"email": "email_http", "httemail": "email_http", "robil": "robilworld",
+	"email": "email_http", "httemail": "email_http", "genericemail": "email_http", "smtpmail": "smtp", "robil": "robilworld",
 }
 
 func foldName(raw string) string {

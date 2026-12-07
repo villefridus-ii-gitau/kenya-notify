@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +63,7 @@ type GenericEmail struct {
 
 // NewGenericEmail validates cfg and returns a ready email provider.
 func NewGenericEmail(cfg GenericEmailConfig) (*GenericEmail, error) {
+	cfg.Format = PayloadFormat(strings.ToLower(strings.TrimSpace(string(cfg.Format))))
 	p := &GenericEmail{cfg: cfg}
 	if strings.TrimSpace(cfg.Name) == "" {
 		return nil, configError("generic_email", store.ChannelEmail, "provider name is required")
@@ -69,6 +73,16 @@ func NewGenericEmail(cfg GenericEmailConfig) (*GenericEmail, error) {
 	}
 	if !validEndpoint(cfg.Endpoint) {
 		return nil, configError(cfg.Name, store.ChannelEmail, "endpoint must use HTTPS or loopback HTTP")
+	}
+	switch cfg.Format {
+	case "", PayloadJSON, PayloadForm:
+	default:
+		return nil, configError(cfg.Name, store.ChannelEmail, fmt.Sprintf("unsupported payload format %q (valid: json, form)", cfg.Format))
+	}
+	for name, value := range cfg.Headers {
+		if !validHeaderField(name, value) {
+			return nil, configError(cfg.Name, store.ChannelEmail, fmt.Sprintf("invalid custom header %q (header names must be HTTP tokens and values must not contain newlines)", name))
+		}
 	}
 	if cfg.Format == "" {
 		p.cfg.Format = PayloadJSON
@@ -92,8 +106,13 @@ func (g *GenericEmail) Channel() store.Channel { return store.ChannelEmail }
 // Send delivers one email through the configured HTTP API.
 func (g *GenericEmail) Send(ctx context.Context, req DispatchRequest) (*DispatchResult, error) {
 	to := strings.TrimSpace(req.Recipient)
-	if !strings.Contains(to, "@") {
+	address, err := mail.ParseAddress(to)
+	if err != nil || strings.ContainsAny(to, "\r\n") || len(address.Address) > 254 {
 		return nil, &Error{Provider: g.cfg.Name, Channel: store.ChannelEmail, Code: ErrInvalidRecipient, Message: "invalid email recipient"}
+	}
+	to = address.Address
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(g.cfg.Name, store.ChannelEmail, "message body is required", ErrRejected)
 	}
 	from := emailFrom(g.cfg.Fields)
 	if from == "" {
@@ -203,6 +222,19 @@ func defaultEmail(name, endpoint string, cfg EmailServiceConfig, format PayloadF
 	return GenericEmailConfig{Name: name, Endpoint: endpoint, Format: format, Timeout: cfg.Timeout}
 }
 
+// requireEmailFrom validates the sender like a mailbox ("Acme <noreply@acme.co.ke>"
+// or a bare address) at construction time, instead of letting every send fail
+// against the upstream API with an opaque 400.
+func requireEmailFrom(name, from string) error {
+	if strings.TrimSpace(from) == "" {
+		return configError(name, store.ChannelEmail, "From is required")
+	}
+	if _, err := mail.ParseAddress(strings.TrimSpace(from)); err != nil {
+		return configError(name, store.ChannelEmail, fmt.Sprintf("From %q is not a valid email address (use e.g. \"Acme <noreply@acme.co.ke>\" or noreply@acme.co.ke)", strings.TrimSpace(from)))
+	}
+	return nil
+}
+
 func requireEmailCredential(name, field, value string) error {
 	if strings.TrimSpace(value) == "" {
 		return configError(name, store.ChannelEmail, fmt.Sprintf("%s is required", field))
@@ -216,7 +248,7 @@ func NewResendEmail(cfg EmailServiceConfig) (*GenericEmail, error) {
 	if err := requireEmailCredential(name, "APIKey", cfg.APIKey); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	p := defaultEmail(name, "https://api.resend.com/emails", cfg, PayloadJSON)
@@ -231,7 +263,7 @@ func NewSendGridEmail(cfg EmailServiceConfig) (*GenericEmail, error) {
 	if err := requireEmailCredential(name, "APIKey", cfg.APIKey); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	p := defaultEmail(name, "https://api.sendgrid.com/v3/mail/send", cfg, PayloadJSON)
@@ -255,7 +287,7 @@ func NewZohoEmail(cfg EmailServiceConfig) (*GenericEmail, error) {
 	if err := requireEmailCredential(name, "AccountID", cfg.AccountID); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("https://mail.zoho.com/api/accounts/%s/messages", url.PathEscape(cfg.AccountID))
@@ -275,7 +307,7 @@ func NewPostmarkEmail(cfg EmailServiceConfig) (*GenericEmail, error) {
 	if err := requireEmailCredential(name, "APIKey (server token)", cfg.APIKey); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	p := defaultEmail(name, "https://api.postmarkapp.com/email", cfg, PayloadJSON)
@@ -301,7 +333,7 @@ func NewMailgunEmail(cfg EmailServiceConfig) (*GenericEmail, error) {
 	if err := requireEmailCredential(name, "Domain", cfg.Domain); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("https://api.mailgun.net/v3/%s/messages", url.PathEscape(cfg.Domain))
@@ -319,7 +351,7 @@ func newEmailGateway(name, endpoint string, cfg EmailServiceConfig) (*GenericEma
 	if err := requireEmailCredential(name, "APIKey", cfg.APIKey); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	p := defaultEmail(name, endpoint, cfg, PayloadJSON)
@@ -369,7 +401,10 @@ func NewSMTPEmail(cfg EmailServiceConfig) (*EmailProvider, error) {
 	if err := requireEmailCredential(name, "SMTPAddr", cfg.SMTPAddr); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if err := validSMTPAddr(cfg.SMTPAddr); err != nil {
+		return nil, configError(name, store.ChannelEmail, err.Error())
+	}
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	return NewEmailProvider(EmailConfig{
@@ -384,8 +419,23 @@ func NewHTTPEmail(cfg EmailServiceConfig) (*EmailProvider, error) {
 	if err := requireEmailCredential(name, "Endpoint", cfg.Endpoint); err != nil {
 		return nil, err
 	}
-	if err := requireEmailCredential(name, "From", cfg.From); err != nil {
+	if !validEndpoint(cfg.Endpoint) {
+		return nil, configError(name, store.ChannelEmail, "Endpoint must use HTTPS or loopback HTTP (the URL is contacted directly; check for a missing scheme)")
+	}
+	if err := requireEmailFrom(name, cfg.From); err != nil {
 		return nil, err
 	}
 	return NewEmailProvider(EmailConfig{From: cfg.From, HTTPEndpoint: cfg.Endpoint, APIKey: cfg.APIKey, Timeout: cfg.Timeout}), nil
+}
+
+func validSMTPAddr(addr string) error {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("SMTPAddr %q must be host:port (e.g. smtp.example.com:587)", strings.TrimSpace(addr))
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("SMTPAddr port %q must be a number between 1 and 65535", port)
+	}
+	return nil
 }

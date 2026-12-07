@@ -61,6 +61,9 @@ func (e *EmailProvider) Send(ctx context.Context, req DispatchRequest) (*Dispatc
 	if subj == "" {
 		subj = "Notification"
 	}
+	if strings.TrimSpace(req.Body) == "" {
+		return nil, rejection(e.Name(), store.ChannelEmail, "message body is required", ErrRejected)
+	}
 	if e.cfg.HTTPEndpoint != "" {
 		payload, _ := json.Marshal(map[string]any{
 			"from":    e.cfg.From,
@@ -83,7 +86,7 @@ func (e *EmailProvider) Send(ctx context.Context, req DispatchRequest) (*Dispatc
 		defer resp.Body.Close()
 		raw, err := readResponse(resp.Body)
 		if err != nil {
-			return nil, err
+			return nil, &Error{Provider: e.Name(), Channel: store.ChannelEmail, Code: ErrUpstream, Message: "could not read email provider response", Cause: err}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, httpFailure(e.Name(), store.ChannelEmail, resp.StatusCode, raw)

@@ -1,0 +1,70 @@
+name: Stress
+
+# Nightly (and on-demand) repetition, fuzzing and benchmark smoke runs.
+# The per-push Checks workflow runs everything once; this workflow exists
+# to catch intermittent races, order-dependent tests, parser crashes and
+# benchmark breakage that a single run can miss.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC nightly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  repeated-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version-file: go.mod
+      - name: Race detector, shuffled, five repetitions
+        run: go test -race -shuffle=on -count=5 ./...
+
+  benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version-file: go.mod
+      - name: Benchmark smoke run
+        run: go test -run=NONE -bench=. -benchtime=100x ./...
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fuzz seed corpus
+        run: go test -run=Fuzz -count=1 ./phone/ ./redaction/ ./provider/ ./templates/
+      - name: Short fuzzing runs
+        run: |
+          set -e
+          go test ./phone/ -run=NONE -fuzz=FuzzNormalize -fuzztime=45s
+          go test ./redaction/ -run=NONE -fuzz=FuzzRedactString -fuzztime=45s
+          go test ./provider/ -run=NONE -fuzz=FuzzParseWhatsAppWebhook -fuzztime=45s
+          go test ./provider/ -run=NONE -fuzz=FuzzParseAfricasTalkingWebhook -fuzztime=45s
+          go test ./provider/ -run=NONE -fuzz=FuzzParseTwilioWebhook -fuzztime=45s
+          go test ./provider/ -run=NONE -fuzz=FuzzParseJSONWebhook -fuzztime=45s
+          go test ./provider/ -run=NONE -fuzz=FuzzDecodeJSONObject -fuzztime=45s
+          go test ./templates/ -run=NONE -fuzz=FuzzCalculateSMSSegments -fuzztime=45s
+          go test ./templates/ -run=NONE -fuzz=FuzzRenderUpsert -fuzztime=45s

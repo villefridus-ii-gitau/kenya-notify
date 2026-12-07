@@ -73,7 +73,9 @@ jobs:
       - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
         with:
           go-version: "1.26.x"
-      - run: go test -race ./tests -run TestSQLDeliveryAcrossInstances -count=1
+      # Full tests package (not a single -run pattern) so every integration
+      # scenario exercises the real Postgres/MySQL services.
+      - run: go test -race ./tests -count=1
         env:
           GOTOOLCHAIN: local
           KENYA_NOTIFY_TEST_POSTGRES_DSN: postgres://postgres:notify_test@127.0.0.1:5432/notify_test?sslmode=disable

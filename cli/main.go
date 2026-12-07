@@ -29,6 +29,11 @@ import (
 	"github.com/villefridus-ii-gitau/kenya-notify/verify"
 )
 
+// version is stamped into release binaries by CI via
+// -ldflags "-X main.version=vX.Y.Z" (see .github/workflows/release.yml).
+// Local builds report "dev".
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -36,6 +41,9 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "version", "-version", "--version":
+		fmt.Printf("kenya-notify %s\n", version)
+		return
 	case "routes":
 		fs := flag.NewFlagSet("routes", flag.ExitOnError)
 		cat := fs.String("category", "all", "Route category (all, system, messages, templates, optouts, webhooks, audit)")
@@ -198,7 +206,7 @@ func main() {
 	}
 }
 
-var cliCommands = []string{"routes", "normalize", "providers", "migrate", "send", "verify-audit", "verify", "serve"}
+var cliCommands = []string{"version", "routes", "normalize", "providers", "migrate", "send", "verify-audit", "verify", "serve"}
 
 // mustNoArgs rejects stray positional arguments (e.g. "normalize 0712345678"
 // without --phone): the flag package stops parsing at the first positional,
@@ -323,6 +331,7 @@ func printUsage() {
 	fmt.Println(`kenya-notify — Kenya Multi-Channel Notification SDK CLI
 
 Usage:
+  kenya-notify version
   kenya-notify routes [--category all|system|messages|templates|optouts|webhooks|audit]
   kenya-notify providers [--channel all|sms|whatsapp|email]
   kenya-notify normalize --phone 0712345678

@@ -52,6 +52,11 @@ func TestNotifyCLI(t *testing.T) {
 	if err == nil || !strings.Contains(string(out), "messages") {
 		t.Fatalf("routes category typo: err=%v out=%s", err, out)
 	}
+	// Version command works and defaults to "dev" without ldflags.
+	out, err = exec.Command(bin, "version").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "kenya-notify dev") {
+		t.Fatalf("version command: err=%v out=%s", err, out)
+	}
 	// Misuse: scheme-less verify base URL is a clear upfront error.
 	out, err = exec.Command(bin, "verify", "--base-url", "localhost:8092").CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "BaseURL") {
